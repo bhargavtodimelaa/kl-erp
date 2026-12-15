@@ -1,0 +1,622 @@
+/* KL ERP - app.js (split from index.html; original logic unchanged, calculators appended near the end) */
+    (function(){document.addEventListener("contextmenu",e=>e.preventDefault());document.addEventListener("keydown",e=>{const k=(e.key||"").toUpperCase();if(k==="F12"||(e.ctrlKey&&e.shiftKey&&["I","J","C","K"].includes(k))||(e.ctrlKey&&["U","S"].includes(k))||(e.metaKey&&e.altKey&&["I","J","C","U"].includes(k))){e.preventDefault();e.stopPropagation();return false;}},true);})();
+
+    const API_BASE="https://kl-erp.bhargavtodimela4.workers.dev";
+    const AY_OPTIONS=[["32","2027-2028"],["29","2026-2027"],["19","2025-2026"],["16","2024-2025"],["15","2023-2024"],["14","2022-2023"],["13","2021-2022"],["10","2020-2021"]];
+    const SEM_FULL=[["1","Odd Sem"],["2","Even Sem"],["3","Summer Term"],["4","Term3"]];
+    const MAX_FRESH_PER_MIN=5,FRESH_WINDOW_MS=60000,FRESH_STORAGE_KEY="kl_erp_fresh_timestamps";
+    let loginMeta=null,currentHandoutData=null,selectedCos=new Set(),latestAttendanceData=null,latestConsolidatedSubjects=[],latestInternalsData=null,internalsCalcGeneration=0,activeGlobalRequests=0;
+    const prefetchCache=new Map(),inflightRequests=new Map();
+
+    const apiUrl=p=>API_BASE+p;
+    const getCookies=()=>localStorage.getItem("kl_erp_cookies")||"";
+    const setCookies=c=>{if(c)localStorage.setItem("kl_erp_cookies",c);};
+    const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+    const escAttr=s=>String(s||"").replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/'/g,"&#39;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    const escJs=s=>String(s||"").replace(/\\/g,"\\\\").replace(/&/g,"&amp;").replace(/'/g,"\\'").replace(/"/g,"&quot;").replace(/\r/g,"\\r").replace(/\n/g,"\\n").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+
+    function getDefaultAyCode(){const n=new Date(),y=n.getFullYear(),s=n.getMonth()+1>=6?y:y-1,f=AY_OPTIONS.find(([,x])=>x===`${s}-${s+1}`);return f?f[0]:"29";}
+    function beginGlobalProgress(slow=false){activeGlobalRequests++;const b=document.getElementById("globalLinearProgress");if(b){b.classList.add("active");if(slow)b.classList.add("slow");}}
+    function endGlobalProgress(){activeGlobalRequests=Math.max(0,activeGlobalRequests-1);if(activeGlobalRequests===0){const b=document.getElementById("globalLinearProgress");if(b)b.classList.remove("active","slow");}}
+
+    function getFreshTimestamps(){try{const r=JSON.parse(localStorage.getItem(FRESH_STORAGE_KEY)||"[]"),n=Date.now();return Array.isArray(r)?r.filter(t=>typeof t==="number"&&n-t<FRESH_WINDOW_MS):[];}catch{return[];}}
+    function consumeFreshQuota(){const n=Date.now(),v=getFreshTimestamps();if(v.length>=MAX_FRESH_PER_MIN){const o=Math.min(...v);return{allowed:false,waitSec:Math.max(1,Math.ceil((FRESH_WINDOW_MS-(n-o))/1000))};}v.push(n);localStorage.setItem(FRESH_STORAGE_KEY,JSON.stringify(v));return{allowed:true,remaining:MAX_FRESH_PER_MIN-v.length};}
+    function showToast(msg,warn=false){const t=document.getElementById("toast");t.innerHTML=`<span class="material-symbols-rounded" style="font-size:18px;">${warn?"warning":"check_circle"}</span><span>${escAttr(msg)}</span>`;t.className=warn?"m3-snackbar warn":"m3-snackbar";clearTimeout(window._toastTimer);window._toastTimer=setTimeout(()=>t.classList.add("hidden"),3400);}
+
+    function renderLinearProgressMarkup(cls=""){return `<div class="m3-linear-progress ${cls}" role="progressbar" aria-label="Loading"><div class="m3-linear-bar primary"></div><div class="m3-linear-bar secondary"></div><div class="m3-linear-stop-dot"></div></div>`;}
+
+    function startSmartLoader(container,title="Connecting to KL ERP..."){
+      const start=Date.now();beginGlobalProgress(false);
+      container.innerHTML=`<div class="m3-loading-surface" id="activeLoaderCard"><div class="m3-loading-header"><div class="m3-loading-title" id="activeLoaderTitle"><span class="material-symbols-rounded">cloud_sync</span><span>${escAttr(title)}</span></div><div class="m3-timer-chip" id="activeLoaderTimer">0.0s</div></div>${renderLinearProgressMarkup()}<div class="m3-loading-sub" id="activeLoaderSub">Fetching live records from newerp.kluniversity.in...</div></div>`;
+      const timer=setInterval(()=>{
+        const e=(Date.now()-start)/1000,card=container.querySelector("#activeLoaderCard"),tEl=container.querySelector("#activeLoaderTitle span:last-child"),sEl=container.querySelector("#activeLoaderSub"),tmr=container.querySelector("#activeLoaderTimer"),bar=container.querySelector(".m3-linear-progress");
+        if(!card||!tmr){clearInterval(timer);return;}
+        tmr.textContent=`${e.toFixed(1)}s`;
+        if(e>=8){card.classList.add("slow-mode");if(bar)bar.classList.add("slow");document.getElementById("globalLinearProgress")?.classList.add("slow");if(tEl)tEl.textContent="Almost there! Holding upstream connection...";if(sEl)sEl.textContent="KL ERP servers are under heavy load. Automatic retries are active — please hold on.";}
+        else if(e>=3.5){card.classList.add("slow-mode");if(bar)bar.classList.add("slow");document.getElementById("globalLinearProgress")?.classList.add("slow");if(tEl)tEl.textContent="Upstream server responding slowly...";if(sEl)sEl.textContent="Retrying and waiting for newerp.kluniversity.in response...";}
+      },200);
+      return()=>{clearInterval(timer);endGlobalProgress();};
+    }
+
+    function startLoginBanner(banner,text){
+      const start=Date.now();beginGlobalProgress(false);
+      banner.className="m3-banner info";
+      banner.innerHTML=`<div class="m3-banner-row"><span id="loginBannerTxt" style="font-weight:600;">${escAttr(text)}</span><span class="mono" id="loginBannerTimer" style="font-size:12px;">0s</span></div>${renderLinearProgressMarkup()}`;
+      const timer=setInterval(()=>{
+        const e=(Date.now()-start)/1000,txt=banner.querySelector("#loginBannerTxt"),tmr=banner.querySelector("#loginBannerTimer"),bar=banner.querySelector(".m3-linear-progress");
+        if(!txt){clearInterval(timer);return;}
+        if(tmr)tmr.textContent=`${e.toFixed(0)}s`;
+        if(e>=7.5){banner.className="m3-banner slow";if(bar)bar.classList.add("slow");txt.textContent="Almost there — holding connection to KL ERP servers...";}
+        else if(e>=3.5){banner.className="m3-banner slow";if(bar)bar.classList.add("slow");txt.textContent="KL ERP servers are slow right now — retrying automatically...";}
+      },300);
+      return()=>{clearInterval(timer);endGlobalProgress();banner.className="m3-banner hidden";};
+    }
+
+    function formatLoginError(raw){const c=String(raw||"").trim(),l=c.toLowerCase();return(l.includes("incorrect username")||l.includes("incorrect password")||l.includes("verification code")||l.includes("captcha"))?"Incorrect University ID, password, or captcha. Please verify and try again.":(c||"Unable to sign in. Please check your credentials and connection.");}
+    function classifyError(err){const m=String(err?.message||err||"Unknown network error"),l=m.toLowerCase();if(l.includes("session expired")||l.includes("401"))return{title:"Session Expired",detail:"Your KL ERP session timed out. Please sign in again.",retryable:false};if(l.includes("abort")||l.includes("timeout")||l.includes("504")||l.includes("502"))return{title:"KL ERP Server Timed Out",detail:"The upstream university server (newerp.kluniversity.in) took too long to respond.",retryable:true};if(l.includes("failed to fetch")||l.includes("networkerror")||l.includes("offline"))return{title:"Network Connection Lost",detail:"Unable to reach the gateway. Check your internet connection and retry.",retryable:true};if(l.includes("rate limit"))return{title:"Refresh Rate Limit",detail:m,retryable:false};return{title:"Unable to Load Data",detail:m,retryable:true};}
+    function renderErrorCard(container,err,retryFn){const i=classifyError(err);container.innerHTML=`<div class="m3-error-card"><div class="m3-error-card-info"><span class="material-symbols-rounded" style="font-size:24px;margin-top:2px;">error</span><div><div style="font-weight:700;font-size:15px;margin-bottom:2px;">${escAttr(i.title)}</div><div style="font-size:13px;opacity:0.92;">${escAttr(i.detail)}</div></div></div>${i.retryable&&retryFn?`<button class="m3-btn m3-btn-filled" onclick="${retryFn}"><span class="material-symbols-rounded">refresh</span>Retry Now</button>`:""}</div>`;}
+
+    async function fetchWithTimeout(url,opts={},ms=22000){const c=new AbortController(),id=setTimeout(()=>c.abort(),ms);try{return await fetch(url,{...opts,signal:c.signal});}catch(e){if(e.name==="AbortError")throw new Error("Request timed out waiting for KL ERP server.");throw e;}finally{clearTimeout(id);}}
+    async function apiCall(endpoint,opts={},cfg={}){
+      const maxRetries=typeof cfg.retries==="number"?cfg.retries:2,ms=cfg.timeoutMs||22000;let lastErr;
+      for(let attempt=0;attempt<=maxRetries;attempt++){
+        try{
+          if(attempt>0){const s=document.getElementById("activeLoaderSub");if(s)s.textContent=`Upstream hiccup — automatic retry ${attempt} of ${maxRetries}...`;await sleep(750*Math.pow(2,attempt-1));}
+          const res=await fetchWithTimeout(apiUrl(endpoint),{...opts,headers:{"Content-Type":"application/json","X-ERP-Cookies":getCookies(),...(opts.headers||{})}},ms);
+          const nc=res.headers.get("X-ERP-Cookies");if(nc)setCookies(nc);
+          let d;try{d=await res.json();}catch{throw new Error(`Invalid response received from server (HTTP ${res.status}).`);}
+          if(d.needLogin||(res.status===401&&endpoint!=="/api/login")){showLogin();const ae=new Error("Session expired. Please sign in again.");ae.noRetry=true;throw ae;}
+          if(!res.ok){const e=new Error(d.error||`Server returned status ${res.status}`);if(res.status>=400&&res.status<500&&res.status!==408&&res.status!==429)e.noRetry=true;throw e;}
+          return d;
+        }catch(e){lastErr=e;if(e.noRetry||attempt===maxRetries)throw e;}
+      }throw lastErr;
+    }
+
+    function getCachedOrFetch(key,fn,fresh=false){
+      if(fresh){const q=consumeFreshQuota();if(!q.allowed){const m=`Rate limit reached (max 5 server refreshes/min). Please wait ${q.waitSec}s before trying again.`;showToast(m,true);const e=new Error(m);e.noRetry=true;return Promise.reject(e);}prefetchCache.delete(key);inflightRequests.delete(key);showToast(`Fetching fresh data from server (${q.remaining} refreshes left this min)...`);}
+      if(prefetchCache.has(key))return Promise.resolve(prefetchCache.get(key));
+      if(inflightRequests.has(key))return inflightRequests.get(key);
+      const p=fn().then(d=>{prefetchCache.set(key,d);inflightRequests.delete(key);return d;}).catch(e=>{inflightRequests.delete(key);throw e;});
+      inflightRequests.set(key,p);return p;
+    }
+
+    function prefetchEndpoint(t){
+      if(!getCookies())return;
+      if(t==="endexam"){const a=document.getElementById("eeAy").value,s=document.getElementById("eeSem").value;getCachedOrFetch(`endexam:${a}:${s}`,()=>apiCall("/api/endexam",{method:"POST",body:JSON.stringify({academicyear:a,semester:s})},{retries:1})).catch(()=>{});}
+      else if(t==="internals"){const a=document.getElementById("intAy").value,s=document.getElementById("intSem").value;getCachedOrFetch(`internals:${a}:${s}`,()=>apiCall("/api/internals",{method:"POST",body:JSON.stringify({academicyear:a,semester:s})},{retries:1})).catch(()=>{});}
+      else if(t==="attendance"){const a=document.getElementById("attAy").value,s=document.getElementById("attSem").value;getCachedOrFetch(`attendance:${a}:${s}`,()=>apiCall("/api/attendance",{method:"POST",body:JSON.stringify({academicyear:a,semesterid:s})},{retries:1})).catch(()=>{});}
+      else if(t==="timetable"){const a=document.getElementById("ttAy").value,s=document.getElementById("ttSem").value;getCachedOrFetch(`timetable:${a}:${s}`,()=>apiCall(`/api/timetable?academicyear=${a}&semesterid=${s}`,{},{retries:1})).catch(()=>{});}
+      else if(t==="handouts"){const a=document.getElementById("hoAy").value,s=document.getElementById("hoSem").value;getCachedOrFetch(`handouts:${a}:${s}`,()=>apiCall("/api/handouts",{method:"POST",body:JSON.stringify({academicyear:a,semester:s})},{retries:1})).catch(()=>{});}
+    }
+
+    function populateSelects(){
+      const d=getDefaultAyCode();
+      for(const i of["eeAy","intAy","attAy","ttAy","hoAy"])document.getElementById(i).innerHTML=AY_OPTIONS.map(([v,l])=>`<option value="${v}" ${v===d?"selected":""}>${l}</option>`).join("");
+      for(const i of["eeSem","intSem","attSem","ttSem","hoSem"])document.getElementById(i).innerHTML=SEM_FULL.map(([v,l])=>`<option value="${v}" ${v==="1"?"selected":""}>${l}</option>`).join("");
+    }
+    function showLogin(keepErr=false){internalsCalcGeneration++;document.getElementById("appView").classList.add("hidden");document.getElementById("loginView").classList.remove("hidden");initLogin(false,keepErr);}
+    function showApp(){document.getElementById("loginView").classList.add("hidden");document.getElementById("appView").classList.remove("hidden");}
+
+    async function initLogin(reset=false,keepErr=false){
+      if(reset)localStorage.removeItem("kl_erp_cookies");
+      const err=document.getElementById("loginErr"),banner=document.getElementById("loginStatusBanner"),refBtn=document.getElementById("refreshCapBtn");
+      if(!keepErr)err.classList.add("hidden");if(refBtn)refBtn.disabled=true;
+      const stop=startLoginBanner(banner,"Connecting to KL ERP & fetching captcha...");
+      try{
+        let d=null;for(let a=0;a<=2;a++){try{if(a>0)await sleep(600*a);const r=await fetchWithTimeout(apiUrl("/api/init-login"),{headers:{"X-ERP-Cookies":getCookies()}},18000);d=await r.json();break;}catch(e){if(a===2)throw e;}}
+        if(d.cookies)setCookies(d.cookies);
+        if(d.alreadyLoggedIn){stop();showApp();loadCgpa(false);return;}
+        loginMeta=d.formMeta;
+        if(d.captchaDataUrl){document.getElementById("captchaWrap").classList.remove("hidden");document.getElementById("captchaImg").src=d.captchaDataUrl;}
+      }catch(e){err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(e.message))}</span><button type="button" class="m3-btn m3-btn-filled m3-btn-sm" onclick="initLogin(true,false)">Retry</button></div>`;err.classList.remove("hidden");}
+      finally{stop();if(refBtn)refBtn.disabled=false;}
+    }
+
+    document.getElementById("loginForm").addEventListener("submit",async e=>{
+      e.preventDefault();
+      const btn=document.getElementById("loginBtn"),txt=document.getElementById("loginBtnText"),err=document.getElementById("loginErr"),banner=document.getElementById("loginStatusBanner");
+      btn.disabled=true;txt.textContent="Signing In...";err.classList.add("hidden");
+      const stop=startLoginBanner(banner,"Authenticating with KL ERP servers...");
+      try{
+        const d=await apiCall("/api/login",{method:"POST",body:JSON.stringify({username:document.getElementById("username").value.trim(),password:document.getElementById("password").value,captcha:document.getElementById("captchaInput").value.trim(),formMeta:loginMeta})},{retries:1,timeoutMs:24000});
+        if(d.cookies)setCookies(d.cookies);prefetchCache.clear();inflightRequests.clear();stop();showApp();loadCgpa(false);
+      }catch(x){stop();err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(x.message))}</span></div>`;err.classList.remove("hidden");document.getElementById("captchaInput").value="";initLogin(false,true);}
+      finally{btn.disabled=false;txt.textContent="Sign In";}
+    });
+
+    function logout(){internalsCalcGeneration++;localStorage.removeItem("kl_erp_cookies");prefetchCache.clear();inflightRequests.clear();showLogin(false);}
+
+    function switchTab(t){
+      document.querySelectorAll(".m3-nav-chip[data-tab]").forEach(b=>b.classList.toggle("active",b.dataset.tab===t));
+      for(const n of["cgpa","endexam","internals","attendance","timetable","seating","feedues","feeorders","handouts"]){
+        const el=document.getElementById(`tab-${n}`);
+        if(n===t){el.classList.remove("hidden");el.classList.remove("anim-in");void el.offsetWidth;el.classList.add("anim-in");}else el.classList.add("hidden");
+      }
+      if(t==="cgpa")loadCgpa(false);if(t==="endexam")loadEndExam(false);if(t==="seating")loadSeating(false);if(t==="feedues")loadFeeDues(false);if(t==="feeorders")loadFeeOrders(false);
+    }
+
+    async function loadCgpa(fresh=false){
+      const lEl=document.getElementById("cgpaLoader"),mEl=document.getElementById("cgpaMain");
+      if(!fresh&&prefetchCache.has("cgpa")&&mEl.dataset.rendered==="1")return;
+      let stop=()=>{};if(fresh)beginGlobalProgress();else{mEl.classList.add("hidden");if(!prefetchCache.has("cgpa"))stop=startSmartLoader(lEl,"Loading Academic Profile & CGPA...");}
+      try{
+        const d=await getCachedOrFetch("cgpa",()=>apiCall("/api/cgpa"),fresh);
+        stop();if(fresh)endGlobalProgress();lEl.innerHTML="";mEl.classList.remove("hidden");mEl.dataset.rendered="1";
+        const s=d.stats,name=s.student_name||"KL ERP Student";
+        document.getElementById("studentHeader").textContent=name;
+        document.getElementById("studentSub").textContent=s.university_id?`${s.university_id} • Made with love by Bhargav out of curiosity`:"Made with love by Bhargav out of curiosity • B.Tech 2nd Year, KLU";
+        document.getElementById("studentAvatar").textContent=name.split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join("")||"KL";
+        document.getElementById("cgpaStats").innerHTML=`<div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">grade</span>Cumulative GPA</div><div class="stat-val ok">${escAttr(s.cgpa)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">verified</span>Credits (Obt / Reg)</div><div class="stat-val">${escAttr(s.obtained_credits)} / ${escAttr(s.registered_credits)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">functions</span>Cumulative Points</div><div class="stat-val">${escAttr(s.cumulative_points)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">hourglass_empty</span>Awaiting Credits</div><div class="stat-val">${escAttr(s.awaiting_credits)}</div></div>`;
+        document.getElementById("cgpaSems").innerHTML=d.semesters.map(sem=>`<div class="m3-sem-card"><div style="color:var(--md-sys-color-primary);font-weight:700;font-size:13px;">${escAttr(sem.label)}</div><div style="font-size:22px;font-weight:700;color:var(--md-status-ok);">${escAttr(sem.sgpa)} <span style="font-size:12px;font-weight:600;color:var(--md-sys-color-on-surface-variant);">SGPA</span></div><div style="font-size:12.5px;color:var(--md-sys-color-on-surface-variant);">${escAttr(sem.courses_count)} Courses • ${escAttr(sem.credits)} Cr • ${escAttr(sem.points)} Pts</div></div>`).join("");
+        document.querySelector("#cgpaTable tbody").innerHTML=d.courses.map(c=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course Name" style="font-weight:500;">${escAttr(c.course_name)}</td><td data-label="Semester">${escAttr(c.academic_year)} (${escAttr(c.semester)})</td><td data-label="Grade"><span class="m3-badge ${c.grade==="F"?"fail":"pass"}">${escAttr(c.grade)}</span></td><td data-label="Points">${escAttr(c.grade_point)}</td><td data-label="Credits">${escAttr(c.credits)}</td><td data-label="Status"><span class="m3-badge ${c.promotion==="F"?"fail":"pass"}">${escAttr(c.promotion)}</span></td><td data-label="Details">${c.view_href?`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.view_href)}','${escJs(c.course_code)}')">View</button>`:"—"}</td></tr>`).join("");
+      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(lEl,e,"loadCgpa(false)");}
+    }
+    function filterCgpaTable(){const q=document.getElementById("cgpaFilter").value.toLowerCase();document.querySelectorAll("#cgpaTable tbody tr").forEach(tr=>{tr.style.display=tr.innerText.toLowerCase().includes(q)?"":"none";});}
+
+    async function loadEndExam(fresh=false){
+      const box=document.getElementById("eeContent"),ay=document.getElementById("eeAy").value,sem=document.getElementById("eeSem").value,k=`endexam:${ay}:${sem}`;
+      if(!fresh&&prefetchCache.has(k)&&box.dataset.loadedKey===k)return;
+      let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has(k))stop=startSmartLoader(box,"Fetching Semester-End Results...");
+      try{
+        const d=await getCachedOrFetch(k,()=>apiCall("/api/endexam",{method:"POST",body:JSON.stringify({academicyear:ay,semester:sem})}),fresh);
+        stop();if(fresh)endGlobalProgress();box.dataset.loadedKey=k;
+        if(!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No courses declared for this term. ${escAttr(d.notices.join(" "))}</div>`;return;}
+        box.innerHTML=`<div class="stats-grid"><div class="m3-stat-card"><div class="stat-label">Term SGPA</div><div class="stat-val ok">${escAttr(d.sgpa)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Credits</div><div class="stat-val">${escAttr(d.total_credits)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Points</div><div class="stat-val">${escAttr(d.total_points)}</div></div></div><div class="m3-table-container"><table><thead><tr><th>#</th><th>Code</th><th>Course</th><th>Grade</th><th>Points</th><th>Credits</th><th>Status</th><th>Details</th></tr></thead><tbody>${d.courses.map(c=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course" style="font-weight:500;">${escAttr(c.course_name)}</td><td data-label="Grade"><span class="m3-badge ${c.grade==="F"?"fail":"pass"}">${escAttr(c.grade)}</span></td><td data-label="Points">${escAttr(c.grade_point)}</td><td data-label="Credits">${escAttr(c.credits)}</td><td data-label="Status">${escAttr(c.promotion)}</td><td data-label="Details">${c.view_href?`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.view_href)}','${escJs(c.course_code)}')">View</button>`:"—"}</td></tr>`).join("")}</tbody></table></div>`;
+      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadEndExam(false)");}
+    }
+
+    async function loadInternals(fresh=false){
+      const box=document.getElementById("intContent"),ay=document.getElementById("intAy").value,sem=document.getElementById("intSem").value,k=`internals:${ay}:${sem}`;
+      if(!fresh&&prefetchCache.has(k)&&box.dataset.loadedKey===k)return;
+      let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has(k))stop=startSmartLoader(box,"Fetching Course Internal Marks...");
+      try{
+        const d=await getCachedOrFetch(k,()=>apiCall("/api/internals",{method:"POST",body:JSON.stringify({academicyear:ay,semester:sem})}),fresh);
+        stop();if(fresh)endGlobalProgress();internalsCalcGeneration++;box.dataset.loadedKey=k;latestInternalsData=d;
+        if(!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No internal marks found for this term. ${escAttr(d.notices.join(" "))}</div>`;return;}
+        box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>#</th><th>Code</th><th>Course Name</th><th>Evaluation Components</th><th>Weighted Final (Expected)</th></tr></thead><tbody>${d.courses.map((c,i)=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course Name" style="font-weight:500;">${escAttr(c.course_name)}</td><td data-label="Components"><div>${c.components.map(m=>`<button class="comp-chip" onclick="openBreakdown('${escJs(m.href)}','${escJs(c.course_code+" - "+m.name)}')">${escAttr(m.name)}</button>`).join("")}</div></td><td data-label="Weighted Final" id="int-total-${i}" style="min-width:170px;"><span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Queued (Subject #${i+1})...</span></td></tr>`).join("")}</tbody></table></div>`;
+        runSequentialInternalsCalculation(fresh);
+      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadInternals(false)");}
+    }
+
+    function extractWeightedFromBreakdown(b){
+      let wSum=0,mSum=0,found=false;
+      if(b&&b.headers&&b.table_rows&&b.table_rows.length){
+        const wI=b.headers.findIndex(h=>h.toLowerCase().includes("weighted")),mI=b.headers.findIndex(h=>h.toLowerCase().trim()==="weight");
+        for(const r of b.table_rows){if(wI>=0&&r[wI]!==undefined){const v=parseFloat(String(r[wI]).replace(/[^0-9.-]/g,""));if(!Number.isNaN(v)){wSum+=v;found=true;}}if(mI>=0&&r[mI]!==undefined){const v=parseFloat(String(r[mI]).replace(/[^0-9.-]/g,""));if(!Number.isNaN(v))mSum+=v;}}
+      }else if(b&&b.rows&&b.rows.length){
+        for(const r of b.rows){const l=(r.label||"").toLowerCase();if(l.includes("weighted")){const v=parseFloat(String(r.value).replace(/[^0-9.-]/g,""));if(!Number.isNaN(v)){wSum+=v;found=true;}}else if(l==="weight"){const v=parseFloat(String(r.value).replace(/[^0-9.-]/g,""));if(!Number.isNaN(v))mSum+=v;}}
+      }return{weightedSum:wSum,weightMaxSum:mSum,foundAny:found};
+    }
+
+    async function calculateSubjectWeightedTotal(idx,bypass=false){
+      if(!latestInternalsData||!latestInternalsData.courses[idx])return;
+      const c=latestInternalsData.courses[idx],el=document.getElementById(`int-total-${idx}`);if(!el)return;
+      if(!c.components||!c.components.length){el.innerHTML=`<span style="color:var(--md-sys-color-on-surface-variant);font-size:12px;">No sections</span>`;return;}
+      el.innerHTML=`<div style="display:flex;flex-direction:column;gap:5px;"><span style="font-size:11.5px;font-weight:600;color:var(--md-sys-color-primary);">Calculating (${c.components.length} sec)...</span>${renderLinearProgressMarkup()}</div>`;
+      try{
+        let tot=0,maxTot=0,cnt=0,failCnt=0;
+        for(const comp of c.components){
+          const k=`breakdown:${comp.href}`;if(bypass)prefetchCache.delete(k);
+          const bd=await getCachedOrFetch(k,()=>apiCall(`/api/breakdown?path=${encodeURIComponent(comp.href)}`,{},{retries:2}),false).catch(()=>{failCnt++;return null;});
+          if(!bd)continue;const{weightedSum,weightMaxSum,foundAny}=extractWeightedFromBreakdown(bd);if(foundAny){tot+=weightedSum;maxTot+=weightMaxSum;cnt++;}
+        }
+        if(cnt===0&&failCnt>0){el.innerHTML=`<button class="m3-btn m3-btn-danger m3-btn-sm" onclick="calculateSubjectWeightedTotal(${idx},true)"><span class="material-symbols-rounded" style="font-size:15px;">refresh</span>Retry</button>`;return;}
+        if(cnt===0){el.innerHTML=`<span class="m3-badge warn">0.00 (Pending)</span>`;return;}
+        const fmt=tot.toFixed(2),out=maxTot>0?` / ${maxTot.toFixed(0)}`:"",rat=maxTot>0?(tot/maxTot)*100:100,cls=rat>=60?"pass":rat>=40?"warn":"fail";
+        el.innerHTML=`<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;"><span class="m3-badge ${cls}" style="font-size:12.5px;">${fmt}${out}</span><span style="font-size:11.5px;color:var(--md-sys-color-on-surface-variant);">(${cnt}/${c.components.length} sec)</span></div>`;
+      }catch{el.innerHTML=`<button class="m3-btn m3-btn-danger m3-btn-sm" onclick="calculateSubjectWeightedTotal(${idx},true)"><span class="material-symbols-rounded" style="font-size:15px;">refresh</span>Retry</button>`;}
+    }
+
+    async function runSequentialInternalsCalculation(bypass=false){
+      if(!latestInternalsData||!latestInternalsData.courses.length)return;
+      const gen=++internalsCalcGeneration,tot=latestInternalsData.courses.length;
+      for(let i=0;i<tot;i++){
+        if(gen!==internalsCalcGeneration)return;await calculateSubjectWeightedTotal(i,bypass);if(gen!==internalsCalcGeneration)return;
+        if(i<tot-1){const nxt=document.getElementById(`int-total-${i+1}`);if(nxt)nxt.innerHTML=`<span style="font-size:12px;color:var(--md-status-warn);font-weight:500;">Waiting 2s (rate-limit safe)...</span>`;await sleep(2000);}
+      }
+      if(gen===internalsCalcGeneration)showToast("All subject expected weighted marks calculated!");
+    }
+
+    function computeConsolidatedSubjects(rows){
+      const W={L:100,P:50,S:25,T:25},N={L:"Lecture",P:"Practical",S:"Skill",T:"Tutorial"},G=new Map();
+      for(const r of rows){
+        const code=(r.course_code||"").trim();
+        if(!G.has(code))G.set(code,{course_code:code,course_desc:r.course_desc,section:r.section,total_conducted:0,total_attended:0,total_absent:0,components:[]});
+        const s=G.get(code),l=(r.ltps||"").trim().toUpperCase(),w=W[l]||100,cond=Number(r.conducted)||0,att=Number(r.attended)||0,abs=Number(r.absent)||0,p=cond>0?Math.ceil((att/cond)*100):Number(r.erp_pct||r.pct_num||0);
+        s.total_conducted+=cond;s.total_attended+=att;s.total_absent+=abs;
+        s.components.push({ltps:l,ltpsName:N[l]||l,weight:w,conducted:cond,attended:att,absent:abs,erpCompPct:p,displayPct:r.percentage,reg_href:r.reg_href||""});
+      }
+      return Array.from(G.values()).map(s=>{
+        let wa=0,wc=0;for(const c of s.components){wa+=c.attended*c.weight;wc+=c.conducted*c.weight;}
+        const exactPct=wc>0?(wa/wc)*100:0,roundedPct=wc>0?Math.ceil(exactPct-1e-9):0,exactDisplay=exactPct.toFixed(2);
+        let sc,sl,bc,cc,dt;
+        if(roundedPct>85){sc="SAFE";sl="No Condonation — No Need to Pay";bc="pass";cc="st-safe";dt=`Exact ${exactDisplay}% → rounded up to ${roundedPct}%. Safe above 85%.`;}
+        else if(roundedPct===85){sc="RISK";sl="Safe (At Risk of Condonation)";bc="warn";cc="st-risk";dt=`Exact ${exactDisplay}% → rounded up to 85%. Borderline — missing classes may drop to 84%.`;}
+        else if(roundedPct>=75){sc="CONDONATION";sl="Under Condonation — Need to Pay";bc="cond";cc="st-cond";dt=`Exact ${exactDisplay}% → rounded up to ${roundedPct}%. Falls in 75%–84% condonation zone.`;}
+        else{sc="DETAINED";sl="Detained (Below 75%)";bc="fail";cc="st-det";dt=`Exact ${exactDisplay}% → rounded up to ${roundedPct}%. Strictly below 75%.`;}
+        return{...s,weightedAtt:wa,weightedCond:wc,exactPct,exactDisplay,roundedPct,statusCode:sc,statusLabel:sl,badgeClass:bc,cardClass:cc,detailText:dt};
+      });
+    }
+
+    function openAttendanceCalcModal(idx){
+      const s=latestConsolidatedSubjects[idx];if(!s)return;
+      document.getElementById("modalTitle").textContent=`Attendance Breakdown • ${s.course_code}`;
+      let h=`<p style="font-size:13.5px;color:var(--md-sys-color-on-surface-variant);margin-bottom:14px;">Each component's classes are multiplied by its LTPS weight, then weighted attended is divided by weighted conducted.</p>`;
+      h+=s.components.map(c=>`<div class="kv-row"><span><strong>${escAttr(c.ltpsName)}</strong> <span style="color:var(--md-sys-color-on-surface-variant);">× ${c.weight}</span></span><strong>${c.attended} / ${c.conducted} (${c.attended*c.weight} / ${c.conducted*c.weight})</strong></div>`).join("");
+      h+=`<div class="kv-row" style="border-color:var(--md-sys-color-primary);"><span>Weighted Total</span><strong style="color:var(--md-sys-color-primary);">${s.weightedAtt} / ${s.weightedCond}</strong></div><div class="kv-row" style="border-color:var(--md-status-ok);"><span>Overall Percentage <span style="color:var(--md-sys-color-on-surface-variant);">• ${s.exactDisplay}% rounded up</span></span><strong style="color:var(--md-status-ok);font-size:16px;">${s.roundedPct}%</strong></div>`;
+      document.getElementById("modalBody").innerHTML=h;document.getElementById("modal").classList.add("open");
+    }
+
+    function renderCondonationPanel(sub){
+      const p=document.getElementById("condStatusPanel");
+      if(!sub||!sub.length){p.innerHTML=`<div class="m3-stat-card">Fetch attendance records first to check subject condonation status.</div>`;return;}
+      p.innerHTML=`<div class="cond-panel"><div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;"><div><h3 style="color:var(--md-sys-color-on-surface);font-size:15.5px;font-weight:700;">Subject-Wise Condonation &amp; Detention Status (LTPS Weighted)</h3><p style="font-size:12.5px;color:var(--md-sys-color-on-surface-variant);">Weighted classes: <strong>L × 100</strong>, <strong>P × 50</strong>, <strong>S × 25</strong>, <strong>T × 25</strong> • Exact % rounded up</p></div><button class="m3-btn m3-btn-outlined m3-btn-sm" onclick="toggleCondonationPanel()">Hide Panel</button></div><div class="cond-grid">${sub.map((s,idx)=>`<div class="cond-card ${s.cardClass}"><div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;"><div><div class="mono" style="font-weight:700;color:var(--md-sys-color-primary);font-size:13px;">${escAttr(s.course_code)}</div><div style="font-size:13px;font-weight:600;color:var(--md-sys-color-on-surface);">${escAttr(s.course_desc)}</div></div><div style="text-align:right;"><div style="font-size:21px;font-weight:700;color:${s.roundedPct>85?"var(--md-status-ok)":s.roundedPct===85?"var(--md-status-warn)":s.roundedPct>=75?"var(--md-status-cond)":"var(--md-status-error)"};">${s.roundedPct}%</div><div style="font-size:11px;color:var(--md-sys-color-on-surface-variant);">${s.exactDisplay}%</div></div></div><div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;"><span class="m3-badge ${s.badgeClass}">${escAttr(s.statusLabel)}</span><button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openAttendanceCalcModal(${idx})">How it's calculated</button></div><div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Components: ${s.components.map(c=>`<strong>${c.ltps}</strong> (×${c.weight}): ${c.attended}/${c.conducted} (${c.erpCompPct}%)`).join(" • ")}</div><div style="font-size:12px;color:var(--md-sys-color-on-surface);">${escAttr(s.detailText)}</div></div>`).join("")}</div></div>`;
+    }
+
+    async function toggleCondonationPanel(){
+      const p=document.getElementById("condStatusPanel"),b=document.getElementById("toggleCondBtn");
+      if(!p.classList.contains("hidden")){p.classList.add("hidden");b.classList.remove("m3-btn-tonal");b.classList.add("m3-btn-outlined");return;}
+      p.classList.remove("hidden");b.classList.remove("m3-btn-outlined");b.classList.add("m3-btn-tonal");
+      closeOtherPanels("condStatusPanel","toggleCondBtn");
+      if(!latestAttendanceData)await loadAttendance(false);if(latestAttendanceData)renderCondonationPanel(latestConsolidatedSubjects);
+    }
+
+    async function loadAttendance(fresh=false){
+      const box=document.getElementById("attContent"),ay=document.getElementById("attAy").value,sem=document.getElementById("attSem").value,k=`attendance:${ay}:${sem}`;
+      if(!fresh&&prefetchCache.has(k)&&box.dataset.loadedKey===k)return;
+      let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has(k))stop=startSmartLoader(box,"Fetching Attendance Register...");
+      try{
+        const d=await getCachedOrFetch(k,()=>apiCall("/api/attendance",{method:"POST",body:JSON.stringify({academicyear:ay,semesterid:sem})}),fresh);
+        stop();if(fresh)endGlobalProgress();box.dataset.loadedKey=k;latestAttendanceData=d;
+        if(!d.rows.length){latestConsolidatedSubjects=[];latestAttendanceData=null;box.innerHTML=`<div class="m3-stat-card">No attendance records found for this term.</div>`;renderCalculators();return;}
+        const u=computeConsolidatedSubjects(d.rows);latestConsolidatedSubjects=u;
+        if(!document.getElementById("condStatusPanel").classList.contains("hidden"))renderCondonationPanel(u);
+        box.innerHTML=`<div class="stats-grid"><div class="m3-stat-card"><div class="stat-label">Overall Aggregate</div><div class="stat-val ok">${escAttr(d.overall_pct)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Conducted</div><div class="stat-val">${escAttr(d.total_conducted)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Attended</div><div class="stat-val ok">${escAttr(d.total_attended)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Absent</div><div class="stat-val bad">${escAttr(d.total_absent)}</div></div></div><div class="m3-table-container"><table><thead><tr><th>Code</th><th>Course</th><th>Components</th><th>Cond</th><th>Att</th><th>Abs</th><th>Aggregate</th><th>Condonation</th><th>Register</th></tr></thead><tbody>${u.map((x,idx)=>`<tr><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:700;">${escAttr(x.course_code)}</td><td data-label="Course" style="font-weight:500;">${escAttr(x.course_desc)}</td><td data-label="Components"><div>${x.components.map(c=>`<span class="m3-badge ${c.erpCompPct<75?"fail":c.erpCompPct<=85?"warn":"pass"}" style="margin:2px 4px 2px 0;">${c.ltps}: ${c.erpCompPct}% (${c.attended}/${c.conducted})</span>`).join("")}</div></td><td data-label="Conducted">${x.total_conducted}</td><td data-label="Attended" style="color:var(--md-status-ok);font-weight:700;">${x.total_attended}</td><td data-label="Absent" style="color:var(--md-status-error);font-weight:700;">${x.total_absent}</td><td data-label="Aggregate"><span class="m3-badge ${x.badgeClass}" style="font-size:13px;" title="Exact: ${x.exactDisplay}% (${x.weightedAtt}/${x.weightedCond})">${x.roundedPct}%</span> <span style="font-size:11.5px;color:var(--md-sys-color-on-surface-variant);">(${x.exactDisplay}%)</span></td><td data-label="Condonation"><span class="m3-badge ${x.badgeClass}">${escAttr(x.statusLabel)}</span></td><td data-label="Register"><div style="display:flex;flex-wrap:wrap;gap:4px;justify-content:flex-end;"><button class="m3-btn m3-btn-outlined m3-btn-sm" onclick="openAttendanceCalcModal(${idx})">Calc</button>${x.components.filter(c=>c.reg_href).map(c=>`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.reg_href)}','${escJs(x.course_code+" ("+c.ltps+")")}')">${c.ltps} Reg</button>`).join("")}</div></td></tr>`).join("")}</tbody></table></div>`;
+      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadAttendance(false)");}
+      renderCalculators();
+    }
+
+    async function loadTimetable(fresh=false){
+      const box=document.getElementById("ttContent"),ay=document.getElementById("ttAy").value,sem=document.getElementById("ttSem").value,k=`timetable:${ay}:${sem}`;
+      if(!fresh&&prefetchCache.has(k)&&box.dataset.loadedKey===k)return;
+      let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has(k))stop=startSmartLoader(box,"Fetching Academic Timetable...");
+      try{
+        const d=await getCachedOrFetch(k,()=>apiCall(`/api/timetable?academicyear=${ay}&semesterid=${sem}`),fresh);
+        stop();if(fresh)endGlobalProgress();box.dataset.loadedKey=k;
+        if(!d.days.length||d.total_classes===0){box.innerHTML=`<div class="m3-stat-card">No timetable found for this term.</div>`;return;}
+        box.innerHTML=`<div class="m3-table-container keep-grid"><table><thead><tr><th>Day</th>${d.periods.map(p=>`<th>P${escAttr(p)}</th>`).join("")}</tr></thead><tbody>${d.days.map(y=>`<tr><td style="font-weight:700;color:var(--md-sys-color-primary);white-space:nowrap;">${escAttr(y.day)}</td>${y.slots.map(t=>t.empty?`<td style="color:var(--md-sys-color-outline);">—</td>`:`<td><div class="slot-card slot-${escAttr(t.ltps)}"><div class="mono" style="font-weight:700;font-size:12.5px;color:var(--md-sys-color-on-surface);">${escAttr(t.code)} [${escAttr(t.ltps)}]</div><div style="font-size:11.5px;color:var(--md-sys-color-on-surface-variant);">${escAttr(t.section)} • ${escAttr(t.room)}</div></div></td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadTimetable(false)");}
+    }
+
+    async function loadSeating(fresh=false){
+      const box=document.getElementById("seatingContent");if(!fresh&&prefetchCache.has("seating")&&box.dataset.loadedKey==="seating")return;
+      let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has("seating"))stop=startSmartLoader(box,"Fetching Exam Seating Plan...");
+      try{
+        const d=await getCachedOrFetch("seating",()=>apiCall("/api/seating"),fresh);
+        stop();if(fresh)endGlobalProgress();box.dataset.loadedKey="seating";
+        if(!d.items.length){box.innerHTML=`<div class="m3-stat-card">No seating allotment found. ${escAttr(d.notices.join(" "))}</div>`;return;}
+        box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>#</th><th>Date</th><th>Exam Type</th><th>Slot</th><th>Course</th><th>Room No</th><th>Ref ID</th></tr></thead><tbody>${d.items.map(i=>`<tr><td data-label="#">${escAttr(i.index)}</td><td data-label="Date">${escAttr(i.exam_date)}</td><td data-label="Exam Type">${escAttr(i.exam_type)}</td><td data-label="Slot">${escAttr(i.exam_slot)}</td><td data-label="Course" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(i.course_code)}</td><td data-label="Room No"><span class="m3-badge pass">${escAttr(i.room_no)}</span></td><td data-label="Ref ID">${escAttr(i.ref_id)}</td></tr>`).join("")}</tbody></table></div>`;
+      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadSeating(false)");}
+    }
+
+    async function loadFeeDues(fresh=false){
+      const box=document.getElementById("feeDuesContent");if(!fresh&&prefetchCache.has("feedues")&&box.dataset.loadedKey==="feedues")return;
+      let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has("feedues"))stop=startSmartLoader(box,"Fetching Fee Structure & Dues...");
+      try{
+        const d=await getCachedOrFetch("feedues",()=>apiCall("/api/feedues"),fresh);
+        stop();if(fresh)endGlobalProgress();box.dataset.loadedKey="feedues";
+        let h="";if(Object.keys(d.consolidate_row).length)h+=`<div class="stats-grid">${Object.entries(d.consolidate_row).map(([k,v])=>`<div class="m3-stat-card"><div class="stat-label">${escAttr(k)}</div><div class="stat-val">${escAttr(v)}</div></div>`).join("")}</div>`;
+        for(const s of d.sections)h+=`<h3 style="color:var(--md-sys-color-on-surface);margin:16px 0 10px;font-size:15.5px;font-weight:700;">${escAttr(s.title)}</h3><div class="m3-table-container"><table><thead><tr>${s.headers.map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${s.rows.map(r=>`<tr>${s.headers.map(x=>`<td data-label="${escAttr(x)}">${escAttr(r.columns[x]||"")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+        box.innerHTML=h||`<div class="m3-stat-card">No fee due records found. ${escAttr(d.notices.join(" "))}</div>`;
+      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadFeeDues(false)");}
+    }
+
+    async function loadFeeOrders(fresh=false){
+      const box=document.getElementById("feeOrdersContent");if(!fresh&&prefetchCache.has("feeorders")&&box.dataset.loadedKey==="feeorders")return;
+      let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has("feeorders"))stop=startSmartLoader(box,"Fetching Fee Orders History...");
+      try{
+        const d=await getCachedOrFetch("feeorders",()=>apiCall("/api/feeorders"),fresh);
+        stop();if(fresh)endGlobalProgress();box.dataset.loadedKey="feeorders";
+        if(!d.orders.length){box.innerHTML=`<div class="m3-stat-card">No fee orders found.</div>`;return;}
+        box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>Order No</th><th>AY / Sem</th><th>Fee Type</th><th>Description</th><th>Amount</th><th>Date</th><th>Status</th></tr></thead><tbody>${d.orders.map(o=>`<tr><td data-label="Order No" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(o.order_no)}</td><td data-label="AY / Sem">${escAttr(o.academic_year)} (${escAttr(o.semester)})</td><td data-label="Fee Type">${escAttr(o.fee_type)}</td><td data-label="Description">${escAttr(o.fee_desc)}</td><td data-label="Amount"><strong>${escAttr(o.currency)} ${escAttr(o.amount)}</strong></td><td data-label="Date">${escAttr(o.date)}</td><td data-label="Status"><span class="m3-badge ${o.status.toLowerCase().includes("success")?"pass":"warn"}">${escAttr(o.status)}</span></td></tr>`).join("")}</tbody></table></div>`;
+      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadFeeOrders(false)");}
+    }
+
+    async function loadHandouts(fresh=false){
+      const box=document.getElementById("hoContent"),ay=document.getElementById("hoAy").value,sem=document.getElementById("hoSem").value,k=`handouts:${ay}:${sem}`;
+      if(!fresh&&prefetchCache.has(k)&&box.dataset.loadedKey===k)return;
+      let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has(k))stop=startSmartLoader(box,"Fetching Course Handouts...");
+      try{
+        const d=await getCachedOrFetch(k,()=>apiCall("/api/handouts",{method:"POST",body:JSON.stringify({academicyear:ay,semester:sem})}),fresh);
+        stop();if(fresh)endGlobalProgress();box.dataset.loadedKey=k;
+        if(!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No course handouts found. ${escAttr(d.notices.join(" "))}</div>`;return;}
+        box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>#</th><th>Code</th><th>Course Name</th><th>Year / Sem</th><th>Department</th><th>Handout</th></tr></thead><tbody>${d.courses.map(c=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course Name" style="font-weight:500;">${escAttr(c.course_desc)}</td><td data-label="Year / Sem">${escAttr(c.offering_year)} (${escAttr(c.semester)})</td><td data-label="Department">${escAttr(c.offered_by)}</td><td data-label="Handout">${c.view_href?`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.view_href)}','${escJs(c.course_code)}')">View Handout</button>`:"—"}</td></tr>`).join("")}</tbody></table></div>`;
+      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadHandouts(false)");}
+    }
+
+    function copyFullSyllabus(){if(!currentHandoutData)return;const r=(currentHandoutData.rows||[]).find(x=>x.label.toLowerCase().includes("syllabus")),t=currentHandoutData.syllabus||(r?r.value:"");if(t)navigator.clipboard.writeText(t).then(()=>showToast("Full Syllabus copied to clipboard!"));else showToast("No syllabus text available for this course.",true);}
+    function toggleCoSelector(){const p=document.getElementById("coPickerBox");if(p)p.classList.toggle("hidden");}
+    function toggleCoSelection(c){if(selectedCos.has(c))selectedCos.delete(c);else selectedCos.add(c);document.querySelectorAll(".co-btn[data-co]").forEach(b=>b.classList.toggle("selected",selectedCos.has(b.dataset.co)));updateSelectedTopicsPreview();}
+    function selectAllCos(l){if(selectedCos.size===l.length)selectedCos.clear();else l.forEach(c=>selectedCos.add(c));document.querySelectorAll(".co-btn[data-co]").forEach(b=>b.classList.toggle("selected",selectedCos.has(b.dataset.co)));updateSelectedTopicsPreview();}
+    function getFilteredDeliveryRows(){return(!currentHandoutData||!currentHandoutData.delivery_rows||selectedCos.size===0)?[]:currentHandoutData.delivery_rows.filter(r=>selectedCos.has((r[1]||"").trim().toUpperCase()));}
+    function updateSelectedTopicsPreview(){
+      const p=document.getElementById("selectedTopicsPreview"),b=document.getElementById("copySelectedCosBtn");if(!p||!b)return;
+      const m=getFilteredDeliveryRows(),s=Array.from(selectedCos).sort((a,x)=>Number(a.slice(2))-Number(x.slice(2)));
+      if(s.length===0){p.innerHTML=`<span style="color:var(--md-sys-color-on-surface-variant);">Select one or more COs above (e.g. CO1, CO2) to preview and copy their topics.</span>`;b.textContent="Copy Selected Topics (0)";b.disabled=true;return;}
+      b.disabled=false;b.textContent=`Copy Selected Topics (${s.join(", ")} • ${m.length})`;
+      if(!m.length){p.innerHTML=`<span style="color:var(--md-status-warn);">No lecture delivery rows matched ${escAttr(s.join(", "))}.</span>`;return;}
+      p.innerHTML=m.map(r=>`<div style="padding:5px 0;border-bottom:1px solid var(--md-sys-color-outline-variant);"><span class="mono" style="color:var(--md-sys-color-primary);font-weight:700;">[S${escAttr(r[0])} • ${escAttr(r[1])}]</span> <span>${escAttr(r[3])}</span></div>`).join("");
+    }
+    function copySelectedCoTopics(){const m=getFilteredDeliveryRows(),s=Array.from(selectedCos).sort((a,x)=>Number(a.slice(2))-Number(x.slice(2)));if(!m.length){showToast("Select at least one CO with available topics first.",true);return;}const l=m.map(r=>`Session ${(r[0]||"").trim()} [${(r[1]||"").trim()}]: ${(r[3]||"").trim()}`);navigator.clipboard.writeText(`${currentHandoutData.title} — Topics (${s.join(", ")}):\n\n${l.join("\n")}`).then(()=>showToast(`Copied ${m.length} topics for ${s.join(", ")} to clipboard!`));}
+
+    async function openBreakdown(path,title){
+      const m=document.getElementById("modal"),b=document.getElementById("modalBody");document.getElementById("modalTitle").textContent=title;m.classList.add("open");currentHandoutData=null;selectedCos.clear();
+      const k=`breakdown:${path}`,stop=prefetchCache.has(k)?()=>{}:startSmartLoader(b,"Fetching Detailed Breakdown...");
+      try{
+        const d=await getCachedOrFetch(k,()=>apiCall(`/api/breakdown?path=${encodeURIComponent(path)}`),false);
+        stop();currentHandoutData=d;if(d.title)document.getElementById("modalTitle").textContent=d.title;
+        let h="";
+        if(d.mode==="handout"){
+          const s=new Set(),add=v=>{const c=(v||"").trim().toUpperCase();if(/^CO\d+$/i.test(c))s.add(c);};
+          (d.table_rows||[]).forEach(r=>add(r[0]));(d.delivery_rows||[]).forEach(r=>add(r[1]));
+          const cos=Array.from(s).sort((x,y)=>Number(x.slice(2))-Number(y.slice(2)));
+          h+=`<div class="handout-actions"><button type="button" class="m3-btn m3-btn-tonal m3-btn-sm" onclick="copyFullSyllabus()"><span class="material-symbols-rounded" style="font-size:16px;">content_copy</span>1. Copy Full Syllabus</button><button type="button" class="m3-btn m3-btn-tonal m3-btn-sm" onclick="toggleCoSelector()"><span class="material-symbols-rounded" style="font-size:16px;">checklist</span>2. Copy Lecture Delivery Plan</button><div id="coPickerBox" class="co-picker hidden"><div class="co-chips-row"><span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);font-weight:600;">Select COs:</span>${cos.length?cos.map(x=>`<button type="button" class="co-btn" data-co="${escAttr(x)}" onclick="toggleCoSelection('${escJs(x)}')">${escAttr(x)}</button>`).join(""):`<span style="font-size:12px;color:var(--md-status-warn);">No CO rows found</span>`}${cos.length?`<button type="button" class="m3-btn m3-btn-outlined m3-btn-sm" onclick='selectAllCos(${JSON.stringify(cos)})'>Toggle All</button>`:""}<button type="button" class="m3-btn m3-btn-filled m3-btn-sm" id="copySelectedCosBtn" disabled onclick="copySelectedCoTopics()">Copy Selected Topics (0)</button></div><div class="topic-preview-box" id="selectedTopicsPreview"><span style="color:var(--md-sys-color-on-surface-variant);">Select one or more COs above (e.g. CO1, CO2) to preview and copy their topics.</span></div></div></div>`;
+        }
+        if(d.rows&&d.rows.length)h+=d.rows.filter(r=>r.label!=="University ID"&&r.label!=="Sname").map(r=>`<div class="kv-row"><span style="color:var(--md-sys-color-on-surface-variant);">${escAttr(r.label)}</span><strong style="text-align:right;max-width:65%;">${escAttr(r.value)}</strong></div>`).join("");
+        if(d.table_rows&&d.table_rows.length)h+=`<h4 style="color:var(--md-sys-color-primary);margin:16px 0 8px;font-size:14.5px;">${d.mode==="handout"?"Course Outcomes (CO)":"Details"}</h4><div class="m3-table-container"><table><thead><tr>${d.headers.map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${d.table_rows.map(r=>`<tr>${r.map((x,i)=>`<td data-label="${escAttr(d.headers[i]||"")}">${escAttr(x)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+        if(d.delivery_rows&&d.delivery_rows.length)h+=`<h4 style="color:var(--md-sys-color-primary);margin:16px 0 8px;font-size:14.5px;">Lecture Delivery Plan</h4><div class="m3-table-container"><table><thead><tr>${d.delivery_headers.map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${d.delivery_rows.map(r=>`<tr>${r.map((x,i)=>`<td data-label="${escAttr(d.delivery_headers[i]||"")}">${escAttr(x)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+        b.innerHTML=h||`<p style="color:var(--md-sys-color-on-surface-variant);">No details found.</p>`;
+      }catch(e){stop();renderErrorCard(b,e,`openBreakdown('${escJs(path)}','${escJs(title)}')`);}
+    }
+    function closeModal(){document.getElementById("modal").classList.remove("open");}
+
+    /* ===== BUNK CALCULATOR + MULTI-CALCULATOR (added; existing logic above is unchanged) =====
+       Weights per component: L x100, P x50, S x25, T x25 (same weights ERP uses in computeConsolidatedSubjects).
+       Bunking a class: conducted +1, attended +0. Attending: conducted +1, attended +1. */
+    const CALC_WEIGHTS={L:100,P:50,S:25,T:25};
+    const CALC_NAMES={L:"Lecture",P:"Practical",S:"Skill",T:"Tutorial"};
+    const CALC_ORDER=["L","P","S","T"];
+    let bunkState={};            // course_code -> {L:n,P:n,S:n,T:n} classes to bunk
+    let multiSteps=[{action:"bunk",comp:"L"},{action:"bunk",comp:"P"},{action:"attend",comp:"S"}];
+    let multiRepeats=1, multiTarget="all", multiSafeMsg="";
+
+    function calcStatusOf(pct){
+      const r=Math.ceil(pct-1e-9);
+      if(r>85)return{code:"SAFE",label:"Safe",cls:"is-safe",badge:"pass"};
+      if(r===85)return{code:"RISK",label:"At Risk of Condonation",cls:"is-risk",badge:"warn"};
+      if(r>=75)return{code:"CONDONATION",label:"Condonation — Need to Pay",cls:"is-cond",badge:"cond"};
+      return{code:"DETAINED",label:"Detained (Below 75%)",cls:"is-det",badge:"fail"};
+    }
+    function projectSubject(s,bunkByComp,attendByComp){
+      let wa=s.weightedAtt,wc=s.weightedCond;
+      for(const c of s.components){
+        const bunk=(bunkByComp&&bunkByComp[c.ltps])||0, att=(attendByComp&&attendByComp[c.ltps])||0;
+        wc+=(bunk+att)*c.weight; wa+=att*c.weight;
+      }
+      const pct=wc>0?(wa/wc)*100:0;
+      return{wa:wa,wc:wc,pct:pct,rounded:wc>0?Math.ceil(pct-1e-9):0};
+    }
+    function calcBar(pct){
+      const w=Math.max(0,Math.min(100,pct));
+      return `<div class="calc-bar"><div class="calc-bar-fill" style="width:${w.toFixed(1)}%"></div></div><div class="calc-scale"><span>0%</span><span>75% condonation</span><span>85% risk line</span><span>100%</span></div>`;
+    }
+    function calcEmpty(icon,text){
+      return `<div class="calc-panel"><div class="calc-head"><div><div class="calc-title"><span class="material-symbols-rounded" style="color:var(--md-sys-color-primary);">${icon}</span>${text.title}</div><p class="calc-sub">${text.sub}</p></div></div></div>`;
+    }
+
+    /* ---------- Bunk Calculator ---------- */
+    function closeOtherPanels(exceptId,exceptBtnId){
+      const panels=[["condStatusPanel","toggleCondBtn"],["bunkCalcPanel","toggleBunkBtn"],["multiCalcPanel","toggleMultiBtn"]];
+      for(const [pid,bid] of panels){ if(pid===exceptId)continue; const pp=document.getElementById(pid); if(pp)pp.classList.add("hidden"); const bb=document.getElementById(bid); if(bb){bb.classList.remove("m3-btn-tonal");bb.classList.add("m3-btn-outlined");} }
+    }
+    function toggleBunkCalculator(){
+      const p=document.getElementById("bunkCalcPanel"),b=document.getElementById("toggleBunkBtn");
+      const show=p.classList.contains("hidden");
+      if(show)closeOtherPanels("bunkCalcPanel","toggleBunkBtn");
+      p.classList.toggle("hidden",!show);
+      if(b){b.classList.toggle("m3-btn-tonal",show);b.classList.toggle("m3-btn-outlined",!show);}
+      if(show)renderBunkCalculator();
+    }
+    function bunkOptions(comp,current){
+      const max=Math.min(80,Math.max(20,(comp.conducted||0)+20));
+      let h="";
+      for(let i=0;i<=max;i++)h+=`<option value="${i}"${i===current?" selected":""}>${i}</option>`;
+      return h;
+    }
+    function renderBunkCalculator(){
+      const p=document.getElementById("bunkCalcPanel");if(!p)return;
+      const subs=latestConsolidatedSubjects||[];
+      if(!subs.length){p.innerHTML=calcEmpty("event_busy",{title:"Bunk Calculator",sub:"Fetch attendance first. Then open this calculator to plan how many Lecture, Practical or Skill classes you can bunk."});return;}
+      // drop state for subjects that no longer exist
+      const codes=new Set(subs.map(s=>s.course_code));
+      Object.keys(bunkState).forEach(k=>{if(!codes.has(k))delete bunkState[k];});
+      let safeN=0,riskN=0;
+      const cards=subs.map(s=>{
+        if(!bunkState[s.course_code])bunkState[s.course_code]={};
+        const sel=bunkState[s.course_code];
+        const proj=projectSubject(s,sel,null),st=calcStatusOf(proj.pct);
+        if(st.cls==="is-safe")safeN++; else if(st.cls==="is-risk")riskN++;
+        const bunkText=CALC_ORDER.filter(k=>sel[k]).map(k=>`${sel[k]} ${CALC_NAMES[k]||k}`).join(", ")||"no classes";
+        const rows=s.components.map(c=>{
+          const cur=sel[c.ltps]||0;
+          return `<div class="bunk-row"><div><div class="comp-name">${escAttr(c.ltpsName)} (${escAttr(c.ltps)}) <span class="m3-badge warn" style="font-size:10.5px;">×${c.weight}</span></div><div class="comp-meta">Attended ${c.attended} / Conducted ${c.conducted} (${c.erpCompPct}%)</div></div><label class="calc-note">Bunk<select class="m3-select bunk-select" data-bunk-code="${escAttr(s.course_code)}" data-bunk-comp="${escAttr(c.ltps)}" onchange="onBunkSelectChange(this)">${bunkOptions(c,cur)}</select></label></div>`;
+        }).join("");
+        return `<div class="calc-card ${st.cls}">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;"><div><div class="calc-code">${escAttr(s.course_code)}</div><div class="calc-name">${escAttr(s.course_desc)}</div></div><span class="m3-badge ${s.badgeClass}">Now ${s.roundedPct}%</span></div>
+          ${rows}
+          <div class="calc-pct-row"><div><span class="calc-pct">${proj.rounded}%</span> <span class="calc-exact">exact ${proj.pct.toFixed(2)}% (${proj.wa}/${proj.wc} weighted)</span></div><span class="calc-status">${st.label}</span></div>
+          ${calcBar(proj.pct)}
+          <div class="calc-note">If you bunk <strong>${escAttr(bunkText)}</strong>, you stay at <strong>${proj.rounded}%</strong>.</div>
+          <div class="calc-actions"><button class="m3-btn m3-btn-outlined m3-btn-sm" onclick="autoMaxSafeBunk('${escJs(s.course_code)}')"><span class="material-symbols-rounded" style="font-size:15px;">shield</span>Max safe bunk</button><button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="resetBunkSubject('${escJs(s.course_code)}')"><span class="material-symbols-rounded" style="font-size:15px;">restart_alt</span>Reset</button></div>
+        </div>`;
+      }).join("");
+      const total=subs.length;
+      p.innerHTML=`<div class="calc-panel">
+        <div class="calc-head"><div><div class="calc-title"><span class="material-symbols-rounded" style="color:var(--md-sys-color-primary);">theater_comedy</span>Bunk Calculator</div>
+        <p class="calc-sub">Pick how many classes to bunk for each component that exists in that subject. Lecture counts ×100, Practical ×50, Skill ×25, Tutorial ×25. The percentage updates at once. <strong style="color:#128a3e;">Green = Safe (&gt;85%)</strong>, <strong style="color:#b06f00;">amber = At Risk / Condonation</strong>, <strong style="color:#b3261e;">red = Detained (&lt;75%)</strong>.</p></div>
+        <div class="calc-actions"><button class="m3-btn m3-btn-outlined m3-btn-sm" onclick="resetAllBunks()"><span class="material-symbols-rounded" style="font-size:15px;">restart_alt</span>Reset all</button><button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="toggleBunkCalculator()">Hide</button></div></div>
+        <div class="calc-summary"><span class="calc-chip">${total} subject${total===1?"":"s"}</span><span class="calc-chip ok">${safeN} safe after bunking</span><span class="calc-chip warn">${riskN} at risk (85%)</span><span class="calc-chip bad">${total-safeN-riskN} in condonation / detained zone</span></div>
+        <div class="calc-grid">${cards}</div></div>`;
+    }
+    function onBunkSelectChange(el){
+      const code=el.dataset.bunkCode,comp=el.dataset.bunkComp;
+      if(!bunkState[code])bunkState[code]={};
+      bunkState[code][comp]=parseInt(el.value,10)||0;
+      renderBunkCalculator();
+    }
+    function resetBunkSubject(code){bunkState[code]={};renderBunkCalculator();}
+    function resetAllBunks(){bunkState={};renderBunkCalculator();showToast("Bunk selections cleared.");}
+    function autoMaxSafeBunk(code){
+      const s=(latestConsolidatedSubjects||[]).find(x=>x.course_code===code);if(!s)return;
+      if(!bunkState[code])bunkState[code]={};
+      // try adding one class at a time (L first, then P, then S/T), stop before leaving SAFE (>85)
+      const trial=Object.assign({},bunkState[code]);
+      let changed=true,guard=0;
+      while(changed&&guard<300){
+        changed=false;guard++;
+        for(const k of CALC_ORDER){
+          if(!s.components.some(c=>c.ltps===k))continue;
+          const cand=Object.assign({},trial);cand[k]=(cand[k]||0)+1;
+          if(calcStatusOf(projectSubject(s,cand,null).pct).cls==="is-safe"){trial[k]=cand[k];changed=true;}
+        }
+      }
+      bunkState[code]=trial;renderBunkCalculator();
+      const t=CALC_ORDER.filter(k=>trial[k]).map(k=>`${trial[k]} ${CALC_NAMES[k]||k}`).join(", ")||"0";
+      showToast(`Max safe bunk for ${code}: ${t}. You stay above 85%.`);
+    }
+
+    /* ---------- Multi-Calculator (sequential scenario planner) ---------- */
+    function toggleMultiCalculator(){
+      const p=document.getElementById("multiCalcPanel"),b=document.getElementById("toggleMultiBtn");
+      const show=p.classList.contains("hidden");
+      if(show)closeOtherPanels("multiCalcPanel","toggleMultiBtn");
+      p.classList.toggle("hidden",!show);
+      if(b){b.classList.toggle("m3-btn-tonal",show);b.classList.toggle("m3-btn-outlined",!show);}
+      if(show)renderMultiCalculator();
+    }
+    function multiStepLabel(st){return `${st.action==="bunk"?"Bunk 1":"Attend 1"} ${CALC_NAMES[st.comp]||st.comp} (${st.comp})`;}
+    function applyStepsToSubject(s,steps,repeats){
+      // returns {proj, timeline:[pct after each single step], skipped:[comps not in subject]}
+      const has={};s.components.forEach(c=>{has[c.ltps]=true;});
+      const clone=JSON.parse(JSON.stringify(s));
+      const timeline=[],skipped=new Set();
+      for(let r=0;r<repeats;r++){
+        for(const st of steps){
+          if(!has[st.comp]){skipped.add(st.comp);continue;}
+          const comp=clone.components.find(c=>c.ltps===st.comp);
+          comp.conducted+=1;if(st.action==="attend")comp.attended+=1;
+          // recompute weighted totals for clone
+          let wa=0,wc=0;for(const c of clone.components){wa+=c.attended*c.weight;wc+=c.conducted*c.weight;}
+          clone.weightedAtt=wa;clone.weightedCond=wc;
+          timeline.push(wc>0?(wa/wc)*100:0);
+        }
+      }
+      let wa=0,wc=0;for(const c of clone.components){wa+=c.attended*c.weight;wc+=c.conducted*c.weight;}
+      const pct=wc>0?(wa/wc)*100:0;
+      return{proj:{wa:wa,wc:wc,pct:pct,rounded:wc>0?Math.ceil(pct-1e-9):0},timeline:timeline,skipped:Array.from(skipped)};
+    }
+    function multiTargetSubjects(){
+      const subs=latestConsolidatedSubjects||[];
+      const found=subs.find(s=>s.course_code===multiTarget);
+      return found?[found]:(subs.length?[subs[0]]:[]);
+    }
+    function getAvailableComps(s){const has={};(s.components||[]).forEach(c=>{has[c.ltps]=true;});return has;}
+    function compOptionsForSubject(s){
+      const has=getAvailableComps(s);
+      const all=[["L","Lecture (L) ×100"],["P","Practical (P) ×50"],["S","Skill (S) ×25"],["T","Tutorial (T) ×25"]];
+      const avail=all.filter(([k])=>has[k]);
+      const list=avail.length?avail:all;
+      return list.map(([k,label])=>`<option value="${k}">${label} — available</option>`).join("");
+    }
+    function subjectCompChips(s){
+      const chips=(s.components||[]).map(c=>`<span class="calc-chip ${c.erpCompPct<75?'bad':s.roundedPct===85?'warn':'ok'}" title="${escAttr(c.ltpsName)} ×${c.weight}">${escAttr(c.ltps)}: ${c.attended}/${c.conducted} (${c.erpCompPct}%) · ×${c.weight}</span>`).join("");
+      return chips||'<span class="calc-note">No components listed for this subject.</span>';
+    }
+    function renderMultiCalculator(){
+      const p=document.getElementById("multiCalcPanel");if(!p)return;
+      const subs=latestConsolidatedSubjects||[];
+      if(!subs.length){p.innerHTML=calcEmpty("repeat",{title:"Multi-Calculator — Sequential Scenario Planner",sub:"Fetch attendance first. Then pick one subject and build a repeating sequence for that subject only, for example: Bunk 1 Lecture → Bunk 1 Practical → Attend 1 Skill."});return;}
+      if(!subs.some(s=>s.course_code===multiTarget))multiTarget=subs[0].course_code;
+      const stepsHtml=multiSteps.length?multiSteps.map((st,i)=>`${i?'<span class="step-arrow">→</span>':""}<span class="step-chip ${st.action}">${escAttr(multiStepLabel(st))}<button type="button" title="Remove step" onclick="removeMultiStep(${i})">×</button></span>`).join(""):`<span class="calc-note">No steps yet. Add a step below, for example “Bunk 1 Lecture”.</span>`;
+      const targets=multiTargetSubjects();
+      let safeN=0,riskN=0;
+      const cards=targets.map(s=>{
+        const res=applyStepsToSubject(s,multiSteps,multiRepeats),proj=res.proj,st=calcStatusOf(proj.pct);
+        if(st.cls==="is-safe")safeN++;else if(st.cls==="is-risk")riskN++;
+        const tl=res.timeline.slice(0,30).map((v,idx)=>{const t=calcStatusOf(v);return `<span class="tl-chip ${t.cls==="is-safe"?"ok":t.cls==="is-risk"?"warn":"bad"}" title="Step ${idx+1}">${idx+1}: ${Math.ceil(v-1e-9)}%</span>`;}).join("");
+        const delta=(proj.pct-s.exactPct);
+        return `<div class="calc-card ${st.cls}">
+          <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;"><div><div class="calc-code">${escAttr(s.course_code)}</div><div class="calc-name">${escAttr(s.course_desc)}</div></div><span class="m3-badge ${s.badgeClass}">Now ${s.roundedPct}%</span></div>
+          <div class="calc-pct-row"><div><span class="calc-pct">${proj.rounded}%</span> <span class="calc-exact">exact ${proj.pct.toFixed(2)}% · ${delta>=0?"+":""}${delta.toFixed(2)} pts (${proj.wa}/${proj.wc} weighted)</span></div><span class="calc-status">${st.label}</span></div>
+          ${calcBar(proj.pct)}
+          <div class="calc-note">After ${multiRepeats} round${multiRepeats===1?"":"s"} of your sequence${res.skipped.length?` · skipped (not in this subject): <strong>${escAttr(res.skipped.join(", "))}</strong>`:""}:</div>
+          ${tl?`<div class="timeline">${tl}${res.timeline.length>30?`<span class="tl-chip">+${res.timeline.length-30} more steps</span>`:""}</div>`:'<div class="calc-note">Add at least one step to simulate.</div>'}
+        </div>`;
+      }).join("");
+      p.innerHTML=`<div class="calc-panel">
+        <div class="calc-head"><div><div class="calc-title"><span class="material-symbols-rounded" style="color:var(--md-sys-color-primary);">repeat</span>Multi-Calculator — Sequential Scenario Planner</div>
+        <p class="calc-sub">Step 1: pick one subject. Step 2: the options below show only the parts that subject has. Step 3: add steps (Bunk or Attend, 1 class at a time) and set how many times the sequence repeats. Weights: L ×100, P ×50, S ×25, T ×25.</p></div>
+        <button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="toggleMultiCalculator()">Hide</button></div>
+        ${targets[0]?`<div class="calc-summary" aria-label="Components in selected subject">${subjectCompChips(targets[0])}</div>`:""}
+        <div class="step-list">${stepsHtml}</div>
+        <div class="multi-builder">
+          <div class="field-col"><label for="multiAction">Action</label><select class="m3-select" id="multiAction"><option value="bunk">Bunk 1 class</option><option value="attend">Attend 1 class</option></select></div>
+          <div class="field-col"><label for="multiComp">Component (only parts this subject has)</label><select class="m3-select" id="multiComp">${compOptionsForSubject(targets[0]||subs[0])}</select></div>
+          <div><button class="m3-btn m3-btn-filled" onclick="addMultiStepFromBuilder()"><span class="material-symbols-rounded" style="font-size:16px;">add</span>Add step</button></div>
+          <div><button class="m3-btn m3-btn-outlined" onclick="clearMultiSteps()">Clear steps</button></div>
+          <div class="field-col"><label for="multiRepeatsSel">Repeat sequence</label><select class="m3-select" id="multiRepeatsSel" onchange="onMultiRepeatsChange(this)">${[1,2,3,4,5,10,15,20,30,40,50].map(n=>`<option value="${n}"${n===multiRepeats?" selected":""}>${n}×</option>`).join("")}</select></div>
+          <div class="field-col"><label for="multiTargetSel">1 — Select subject (one only)</label><select class="m3-select" id="multiTargetSel" onchange="onMultiTargetChange(this)">${subs.map(s=>`<option value="${escAttr(s.course_code)}"${multiTarget===s.course_code?" selected":""}>${escAttr(s.course_code)} — ${escAttr(s.course_desc)}</option>`).join("")}</select></div>
+        </div>
+        <div class="calc-actions" style="margin-top:12px;">
+          <button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="applyMultiPreset('example')">Example: Bunk 1L → Bunk 1P → Attend 1S</button>
+          <button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="applyMultiPreset('bunkL')">Bunk 1 Lecture only</button>
+          <button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="applyMultiPreset('recover')">Attend 1L → Attend 1P → Attend 1S</button>
+          <button class="m3-btn m3-btn-filled m3-btn-sm" onclick="maxSafeCycles()"><span class="material-symbols-rounded" style="font-size:15px;">shield</span>How many safe rounds?</button>
+        </div>
+        ${multiSafeMsg?`<div class="m3-banner info" style="margin-top:12px;">${escAttr(multiSafeMsg)}</div>`:""}
+        <div class="calc-summary"><span class="calc-chip">${targets.length} subject${targets.length===1?"":"s"} simulated</span><span class="calc-chip ok">${safeN} safe (&gt;85%)</span><span class="calc-chip warn">${riskN} at risk (85%)</span><span class="calc-chip bad">${targets.length-safeN-riskN} condonation / detained</span></div>
+        <div class="calc-grid">${cards||'<div class="calc-note">No subjects match the current target.</div>'}</div></div>`;
+    }
+    function addMultiStepFromBuilder(){
+      const a=document.getElementById("multiAction"),c=document.getElementById("multiComp");
+      if(!a||!c)return;
+      multiSteps.push({action:a.value,comp:c.value});multiSafeMsg="";renderMultiCalculator();
+    }
+    function removeMultiStep(i){multiSteps.splice(i,1);multiSafeMsg="";renderMultiCalculator();}
+    function clearMultiSteps(){multiSteps=[];multiSafeMsg="";renderMultiCalculator();}
+    function onMultiRepeatsChange(el){multiRepeats=Math.max(1,parseInt(el.value,10)||1);multiSafeMsg="";renderMultiCalculator();}
+    function onMultiTargetChange(el){multiTarget=el.value;multiSafeMsg="";const t=multiTargetSubjects()[0];if(t){const has=getAvailableComps(t);multiSteps=multiSteps.filter(st=>has[st.comp]);}renderMultiCalculator();}
+    function applyMultiPreset(name){
+      const _t=multiTargetSubjects()[0];const _has=_t?getAvailableComps(_t):{L:1,P:1,S:1,T:1};const _f=a=>a.filter(st=>_has[st.comp]);
+      if(name==="example")multiSteps=_f([{action:"bunk",comp:"L"},{action:"bunk",comp:"P"},{action:"attend",comp:"S"}]);
+      else if(name==="bunkL")multiSteps=_f([{action:"bunk",comp:"L"}]);
+      else if(name==="recover")multiSteps=_f([{action:"attend",comp:"L"},{action:"attend",comp:"P"},{action:"attend",comp:"S"}]);
+      if(!multiSteps.length){const first=_t&&_t.components&&_t.components[0]?_t.components[0].ltps:"L";multiSteps=[{action:"bunk",comp:first}];}
+      multiSafeMsg="";renderMultiCalculator();
+    }
+    function maxSafeCycles(){
+      const targets=multiTargetSubjects();
+      if(!multiSteps.length){showToast("Add at least one step first.",true);return;}
+      let safeRounds=0;
+      for(let r=1;r<=200;r++){
+        const ok=targets.every(s=>calcStatusOf(applyStepsToSubject(s,multiSteps,r).proj.pct).cls==="is-safe");
+        if(ok)safeRounds=r;else break;
+      }
+      const first=targets[0];
+      if(safeRounds===0){
+        const s0=first?applyStepsToSubject(first,multiSteps,1).proj:null;
+        multiSafeMsg=`Even 1 round is not safe for this subject${first?` (${first.course_code} would be ${s0.rounded}% — ${calcStatusOf(s0.pct).label})`:""}. Try attending more classes in the sequence.`;
+      }else{
+        multiSafeMsg=`You can repeat this sequence ${safeRounds} round${safeRounds===1?"":"s"} and this subject stays Safe (above 85%). Round ${safeRounds+1} would push it to risk or below.`;
+        multiRepeats=safeRounds;
+      }
+      renderMultiCalculator();
+    }
+    function renderCalculators(){
+      if(!document.getElementById("bunkCalcPanel").classList.contains("hidden"))renderBunkCalculator();
+      if(!document.getElementById("multiCalcPanel").classList.contains("hidden"))renderMultiCalculator();
+    }
+
+    populateSelects();
+    if(getCookies()){showApp();loadCgpa(false);}else showLogin(false);
+  
