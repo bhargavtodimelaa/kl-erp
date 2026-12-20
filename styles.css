@@ -332,6 +332,69 @@ tbody tr:hover td { background: #f6f3ff; }
   .bunk-select { width: 92px; }
   .calc-grid { grid-template-columns: 1fr; }
 }
+/* ===== Saved Credentials Quick-Fill Card ===== */
+.saved-cred-box {
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: 16px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.saved-cred-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--md-sys-color-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.saved-cred-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--md-sys-color-surface-container-lowest);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: 12px;
+  padding: 10px 12px;
+  cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+}
+.saved-cred-card:hover {
+  border-color: var(--md-sys-color-primary);
+  box-shadow: var(--md-elev-1);
+  transform: translateY(-1px);
+}
+.saved-cred-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.saved-cred-user {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--md-sys-color-on-surface);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.saved-cred-mask {
+  font-size: 11.5px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+.saved-cred-or {
+  text-align: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface-variant);
+  margin: 2px 0 -4px;
+}
 
 /* Loading bar always moves (restored) */
 .m3-linear-progress .m3-linear-bar.primary { animation: m3LinearPrimary 2.1s cubic-bezier(0.65,0.815,0.735,0.395) infinite !important; }
