@@ -399,3 +399,53 @@ tbody tr:hover td { background: #f6f3ff; }
 /* Loading bar always moves (restored) */
 .m3-linear-progress .m3-linear-bar.primary { animation: m3LinearPrimary 2.1s cubic-bezier(0.65,0.815,0.735,0.395) infinite !important; }
 .m3-linear-progress .m3-linear-bar.secondary { animation: m3LinearSecondary 2.1s cubic-bezier(0.165,0.84,0.44,1) 1.15s infinite !important; }
+/* ===== Mobile Bottom Navigation Bar (desktop unchanged) ===== */
+@media (max-width: 768px) {
+  /* Leave room at the bottom so content isn't hidden behind the bar */
+  #appView {
+    padding-bottom: calc(78px + env(safe-area-inset-bottom));
+  }
+
+  /* Move the existing nav container to the bottom */
+  .nav-tabs {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 900;
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 8px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none; /* Firefox */
+    padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+    margin: 0;
+    border-radius: 18px 18px 0 0;
+    background: var(--md-sys-color-surface-container, rgba(20, 20, 28, 0.92));
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-top: 1px solid var(--md-sys-color-outline-variant, rgba(255, 255, 255, 0.12));
+    box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.25);
+  }
+
+  .nav-tabs::-webkit-scrollbar {
+    display: none; /* Chrome / Safari */
+  }
+
+  /* Make each chip easy to tap and prevent squishing */
+  .nav-tabs .m3-nav-chip {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    min-height: 40px;
+    padding: 0 14px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* Keep toast/snackbar above the bottom bar */
+  #toast {
+    bottom: calc(82px + env(safe-area-inset-bottom));
+  }
+}
