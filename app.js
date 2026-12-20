@@ -105,7 +105,7 @@
       try{
         let d=null;for(let a=0;a<=2;a++){try{if(a>0)await sleep(600*a);const r=await fetchWithTimeout(apiUrl("/api/init-login"),{headers:{"X-ERP-Cookies":getCookies()}},18000);d=await r.json();break;}catch(e){if(a===2)throw e;}}
         if(d.cookies)setCookies(d.cookies);
-        if(d.alreadyLoggedIn){stop();showApp();loadCgpa(false);return;}
+        if(d.alreadyLoggedIn){stop();showApp();switchTab("profile");return;}
         loginMeta=d.formMeta;
         if(d.captchaDataUrl){document.getElementById("captchaWrap").classList.remove("hidden");document.getElementById("captchaImg").src=d.captchaDataUrl;}
       }catch(e){err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(e.message))}</span><button type="button" class="m3-btn m3-btn-filled m3-btn-sm" onclick="initLogin(true,false)">Retry</button></div>`;err.classList.remove("hidden");}
@@ -119,7 +119,7 @@
       const stop=startLoginBanner(banner,"Authenticating with KL ERP servers...");
       try{
         const d=await apiCall("/api/login",{method:"POST",body:JSON.stringify({username:document.getElementById("username").value.trim(),password:document.getElementById("password").value,captcha:document.getElementById("captchaInput").value.trim(),formMeta:loginMeta})},{retries:1,timeoutMs:24000});
-        if(d.cookies)setCookies(d.cookies);prefetchCache.clear();inflightRequests.clear();stop();showApp();loadCgpa(false);
+        if(d.cookies)setCookies(d.cookies);prefetchCache.clear();inflightRequests.clear();stop();showApp();switchTab("profile");
       }catch(x){stop();err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(x.message))}</span></div>`;err.classList.remove("hidden");document.getElementById("captchaInput").value="";initLogin(false,true);}
       finally{btn.disabled=false;txt.textContent="Sign In";}
     });
@@ -128,11 +128,11 @@
 
     function switchTab(t){
       document.querySelectorAll(".m3-nav-chip[data-tab]").forEach(b=>b.classList.toggle("active",b.dataset.tab===t));
-      for(const n of["cgpa","endexam","internals","attendance","timetable","seating","feedues","feeorders","handouts"]){
+      for(const n of["cgpa","endexam","internals","attendance","timetable","seating","feedues","feeorders","handouts","profile"]){
         const el=document.getElementById(`tab-${n}`);
         if(n===t){el.classList.remove("hidden");el.classList.remove("anim-in");void el.offsetWidth;el.classList.add("anim-in");}else el.classList.add("hidden");
       }
-      if(t==="cgpa")loadCgpa(false);if(t==="endexam")loadEndExam(false);if(t==="seating")loadSeating(false);if(t==="feedues")loadFeeDues(false);if(t==="feeorders")loadFeeOrders(false);
+      if(t==="cgpa")loadCgpa(false);if(t==="endexam")loadEndExam(false);if(t==="seating")loadSeating(false);if(t==="feedues")loadFeeDues(false);if(t==="feeorders")loadFeeOrders(false);if(t==="profile")loadProfile(false);
     }
 
     async function loadCgpa(fresh=false){
@@ -310,17 +310,127 @@
         box.innerHTML=h||`<div class="m3-stat-card">No fee due records found. ${escAttr(d.notices.join(" "))}</div>`;
       }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadFeeDues(false)");}
     }
+async function loadFeeOrders(fresh=false){
+  const box=document.getElementById("feeOrdersContent");if(!fresh&&prefetchCache.has("feeorders")&&box.dataset.loadedKey==="feeorders")return;
+  let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has("feeorders"))stop=startSmartLoader(box,"Fetching Fee Orders History...");
+  try{
+    const d=await getCachedOrFetch("feeorders",()=>apiCall("/api/feeorders"),fresh);
+    stop();if(fresh)endGlobalProgress();box.dataset.loadedKey="feeorders";
+    if(!d.orders.length){box.innerHTML=`<div class="m3-stat-card">No fee orders found.</div>`;return;}
 
-    async function loadFeeOrders(fresh=false){
-      const box=document.getElementById("feeOrdersContent");if(!fresh&&prefetchCache.has("feeorders")&&box.dataset.loadedKey==="feeorders")return;
-      let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has("feeorders"))stop=startSmartLoader(box,"Fetching Fee Orders History...");
-      try{
-        const d=await getCachedOrFetch("feeorders",()=>apiCall("/api/feeorders"),fresh);
-        stop();if(fresh)endGlobalProgress();box.dataset.loadedKey="feeorders";
-        if(!d.orders.length){box.innerHTML=`<div class="m3-stat-card">No fee orders found.</div>`;return;}
-        box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>Order No</th><th>AY / Sem</th><th>Fee Type</th><th>Description</th><th>Amount</th><th>Date</th><th>Status</th></tr></thead><tbody>${d.orders.map(o=>`<tr><td data-label="Order No" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(o.order_no)}</td><td data-label="AY / Sem">${escAttr(o.academic_year)} (${escAttr(o.semester)})</td><td data-label="Fee Type">${escAttr(o.fee_type)}</td><td data-label="Description">${escAttr(o.fee_desc)}</td><td data-label="Amount"><strong>${escAttr(o.currency)} ${escAttr(o.amount)}</strong></td><td data-label="Date">${escAttr(o.date)}</td><td data-label="Status"><span class="m3-badge ${o.status.toLowerCase().includes("success")?"pass":"warn"}">${escAttr(o.status)}</span></td></tr>`).join("")}</tbody></table></div>`;
-      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadFeeOrders(false)");}
+    const parseAmt=v=>parseFloat(String(v||"").replace(/[^0-9.-]/g,""))||0;
+    const fmtAmt=n=>Number(n||0).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2});
+
+    const successful=d.orders.filter(o=>String(o.status||"").toLowerCase().includes("success"));
+    const otherCount=d.orders.length-successful.length;
+
+    const currencyTotals=new Map();
+    const byType=new Map();
+    for(const o of successful){
+      const cur=(o.currency||"INR").trim().toUpperCase();
+      const amt=parseAmt(o.amount);
+      currencyTotals.set(cur,(currencyTotals.get(cur)||0)+amt);
+
+      const type=(o.fee_type||"Other").trim();
+      const tKey=`${cur}|||${type}`;
+      if(!byType.has(tKey))byType.set(tKey,{cur,type,count:0,total:0});
+      const b=byType.get(tKey);
+      b.count+=1;
+      b.total+=amt;
     }
+
+    const totalText=currencyTotals.size
+      ? Array.from(currencyTotals.entries()).map(([cur,sum])=>`${cur} ${fmtAmt(sum)}`).join(" + ")
+      : "0.00";
+
+    let summaryHtml=`<div class="stats-grid" style="margin-bottom:14px;">
+      <div class="m3-stat-card">
+        <div class="stat-label">Total Fee Paid (Successful)</div>
+        <div class="stat-val ok" style="font-size:20px;">${escAttr(totalText)}</div>
+      </div>
+      <div class="m3-stat-card">
+        <div class="stat-label">Successful Payments</div>
+        <div class="stat-val">${successful.length}</div>
+      </div>
+      <div class="m3-stat-card">
+        <div class="stat-label">Other / Pending / Failed</div>
+        <div class="stat-val">${otherCount}</div>
+      </div>
+      <div class="m3-stat-card">
+        <div class="stat-label">Total Orders</div>
+        <div class="stat-val">${d.orders.length}</div>
+      </div>
+    </div>`;
+
+    if(byType.size){
+      const typeRows=Array.from(byType.values()).sort((a,b)=>b.total-a.total).map(b=>
+        `<div class="kv-row" style="margin:0;padding:8px 12px;">
+          <span><strong>${escAttr(b.type)}</strong> <span style="color:var(--md-sys-color-on-surface-variant);font-size:12px;">(${b.count} payment${b.count===1?"":"s"})</span></span>
+          <strong style="color:var(--md-status-ok);">${escAttr(b.cur)} ${fmtAmt(b.total)}</strong>
+        </div>`
+      ).join("");
+      summaryHtml+=`<div class="m3-sem-card" style="gap:6px;margin-bottom:16px;">
+        <div style="color:var(--md-sys-color-primary);font-weight:700;font-size:13.5px;">Paid Breakdown by Fee Type</div>
+        ${typeRows}
+      </div>`;
+    }
+
+    box.innerHTML=summaryHtml+`<div class="m3-table-container"><table><thead><tr><th>Order No</th><th>AY / Sem</th><th>Fee Type</th><th>Description</th><th>Amount</th><th>Date</th><th>Status</th></tr></thead><tbody>${d.orders.map(o=>`<tr><td data-label="Order No" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(o.order_no)}</td><td data-label="AY / Sem">${escAttr(o.academic_year)} (${escAttr(o.semester)})</td><td data-label="Fee Type">${escAttr(o.fee_type)}</td><td data-label="Description">${escAttr(o.fee_desc)}</td><td data-label="Amount"><strong>${escAttr(o.currency)} ${escAttr(o.amount)}</strong></td><td data-label="Date">${escAttr(o.date)}</td><td data-label="Status"><span class="m3-badge ${o.status.toLowerCase().includes("success")?"pass":"warn"}">${escAttr(o.status)}</span></td></tr>`).join("")}</tbody></table></div>`;
+  }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadFeeOrders(false)");}
+}
+async function loadProfile(fresh=false){
+  const box=document.getElementById("profileContent");
+  if(!fresh&&prefetchCache.has("profile")&&box.dataset.loadedKey==="profile")return;
+  let stop=()=>{};
+  if(fresh)beginGlobalProgress();
+  else if(!prefetchCache.has("profile"))stop=startSmartLoader(box,"Fetching Student Profile...");
+  try{
+    const d=await getCachedOrFetch("profile",()=>apiCall("/api/profile"),fresh);
+    stop();if(fresh)endGlobalProgress();
+    box.dataset.loadedKey="profile";
+
+    const initials=(d.name||"KL").split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join("")||"KL";
+    if(d.name)document.getElementById("studentHeader").textContent=d.name;
+if(d.university_id)document.getElementById("studentSub").textContent=`${d.university_id} • Made with love by Bhargav out of curiosity`;
+document.getElementById("studentAvatar").textContent=initials;
+    const coursesTab=(d.tabs||[]).find(t=>t.label.trim().toLowerCase()==="courses");
+    let h="";
+    if(d.name||d.university_id){
+      h+=`<div class="m3-top-app-bar" style="margin-bottom:16px;"><div class="student-identity"><div class="student-avatar">${escAttr(initials)}</div><div><div class="student-name">${escAttr(d.name||"Student Profile")}</div><div class="student-meta mono">University ID: ${escAttr(d.university_id||"—")}</div></div></div></div>`;
+    }
+    if(d.details&&d.details.length){
+      h+=d.details.map(r=>`<div class="kv-row"><span style="color:var(--md-sys-color-on-surface-variant);">${escAttr(r.label)}</span><strong style="text-align:right;max-width:65%;word-break:break-word;">${escAttr(r.value)}</strong></div>`).join("");
+    }
+    if(d.tabs&&d.tabs.length){
+      h+=`<h3 style="color:var(--md-sys-color-on-surface);margin:18px 0 10px;font-size:15px;font-weight:700;">More Profile Sections</h3><div style="display:flex;flex-wrap:wrap;gap:8px;">${d.tabs.map(t=>`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(t.href)}','${escJs(t.label)}')">${escAttr(t.label)}</button>`).join("")}</div>`;
+    }
+    if(coursesTab){
+      h+=`<h3 style="color:var(--md-sys-color-on-surface);margin:20px 0 10px;font-size:15px;font-weight:700;">Registered Courses Summary</h3><div id="profileCoursesSummary"></div>`;
+    }
+    box.innerHTML=h||`<div class="m3-stat-card">No profile details found.</div>`;
+
+    if(coursesTab){
+      const sumBox=document.getElementById("profileCoursesSummary");
+      const ck=`breakdown:${coursesTab.href}`;
+      if(fresh)prefetchCache.delete(ck);
+      if(sumBox){
+        if(!prefetchCache.has(ck)){
+          sumBox.innerHTML=`<div class="m3-loading-surface" style="padding:12px 14px;"><div style="font-size:13px;font-weight:600;color:var(--md-sys-color-primary);margin-bottom:8px;">Loading registered courses summary...</div>${renderLinearProgressMarkup()}</div>`;
+        }
+        try{
+          const cd=await getCachedOrFetch(ck,()=>apiCall(`/api/breakdown?path=${encodeURIComponent(coursesTab.href)}`),false);
+          const html=(cd.table_rows&&cd.table_rows.length&&Array.isArray(cd.headers))?buildCoursesSummaryHtml(cd.headers,cd.table_rows):"";
+          sumBox.innerHTML=html||`<div class="m3-stat-card">No registered courses summary available.</div>`;
+        }catch(ce){
+          sumBox.innerHTML=`<div class="m3-stat-card" style="font-size:13px;color:var(--md-sys-color-on-surface-variant);">Could not load courses summary automatically. Tap <strong>Courses</strong> above to retry.</div>`;
+        }
+      }
+    }
+  }catch(e){
+    stop();if(fresh)endGlobalProgress();
+    if(!fresh)renderErrorCard(box,e,"loadProfile(false)");
+  }
+}
 
     async function loadHandouts(fresh=false){
       const box=document.getElementById("hoContent"),ay=document.getElementById("hoAy").value,sem=document.getElementById("hoSem").value,k=`handouts:${ay}:${sem}`;
@@ -348,13 +458,114 @@
       p.innerHTML=m.map(r=>`<div style="padding:5px 0;border-bottom:1px solid var(--md-sys-color-outline-variant);"><span class="mono" style="color:var(--md-sys-color-primary);font-weight:700;">[S${escAttr(r[0])} • ${escAttr(r[1])}]</span> <span>${escAttr(r[3])}</span></div>`).join("");
     }
     function copySelectedCoTopics(){const m=getFilteredDeliveryRows(),s=Array.from(selectedCos).sort((a,x)=>Number(a.slice(2))-Number(x.slice(2)));if(!m.length){showToast("Select at least one CO with available topics first.",true);return;}const l=m.map(r=>`Session ${(r[0]||"").trim()} [${(r[1]||"").trim()}]: ${(r[3]||"").trim()}`);navigator.clipboard.writeText(`${currentHandoutData.title} — Topics (${s.join(", ")}):\n\n${l.join("\n")}`).then(()=>showToast(`Copied ${m.length} topics for ${s.join(", ")} to clipboard!`));}
+function buildCoursesSummaryHtml(headers, rows) {
+  const idx = name => headers.findIndex(h => h.trim().toUpperCase() === name);
+  const yearI = idx("YEAR");
+  const ayI = idx("ACADEMICYEAR");
+  const semI = idx("SEMESTER");
+  const codeI = idx("COURSECODE");
+  const descI = idx("COURSEDESC");
+  const ltpsI = idx("LTPS");
+  const secI = idx("SECTION");
 
+  if (codeI < 0 || ayI < 0 || semI < 0) return "";
+
+  const uniqueCourses = new Set();
+  const uniqueYears = new Set();
+  const groups = new Map();
+
+  for (const r of rows) {
+    const year = yearI >= 0 ? (r[yearI] || "").trim() : "";
+    const ay = (r[ayI] || "").trim();
+    const sem = (r[semI] || "").trim();
+    const code = (r[codeI] || "").trim();
+    const desc = descI >= 0 ? (r[descI] || "").trim() : "";
+    const ltps = ltpsI >= 0 ? (r[ltpsI] || "").trim() : "";
+    const sec = secI >= 0 ? (r[secI] || "").trim() : "";
+    if (!code) continue;
+
+    uniqueCourses.add(code);
+    if (year) uniqueYears.add(`Year ${year}`);
+
+    const gKey = `${ay}|||${sem}|||${year}`;
+    if (!groups.has(gKey)) {
+      groups.set(gKey, { year, ay, sem, courses: new Map() });
+    }
+    const g = groups.get(gKey);
+    if (!g.courses.has(code)) {
+      g.courses.set(code, { code, desc, ltps: new Set(), sections: new Set() });
+    }
+    const c = g.courses.get(code);
+    if (ltps) c.ltps.add(ltps);
+    if (sec) c.sections.add(sec);
+  }
+
+  const semRank = s => {
+    const l = s.toLowerCase();
+    if (l.includes("summer") || l.includes("term3")) return 3;
+    if (l.includes("even")) return 2;
+    if (l.includes("odd")) return 1;
+    return 0;
+  };
+  const sortedGroups = Array.from(groups.values()).sort((a, b) => {
+    if (b.ay !== a.ay) return b.ay.localeCompare(a.ay);
+    return semRank(b.sem) - semRank(a.sem);
+  });
+
+  const statsHtml = `
+    <div class="stats-grid" style="margin-bottom:14px;">
+      <div class="m3-stat-card">
+        <div class="stat-label">Unique Courses</div>
+        <div class="stat-val ok">${uniqueCourses.size}</div>
+      </div>
+      <div class="m3-stat-card">
+        <div class="stat-label">Total LTPS Entries</div>
+        <div class="stat-val">${rows.length}</div>
+      </div>
+      <div class="m3-stat-card">
+        <div class="stat-label">Semesters</div>
+        <div class="stat-val">${sortedGroups.length}</div>
+      </div>
+      <div class="m3-stat-card">
+        <div class="stat-label">Years Covered</div>
+        <div class="stat-val" style="font-size:17px;">${escAttr(Array.from(uniqueYears).sort().join(", ") || "—")}</div>
+      </div>
+    </div>`;
+
+  const groupCards = sortedGroups.map(g => {
+    const list = Array.from(g.courses.values()).map(c => {
+      const meta = [
+        c.ltps.size ? Array.from(c.ltps).join(", ") : "",
+        c.sections.size ? Array.from(c.sections).join(", ") : ""
+      ].filter(Boolean).join(" • ");
+      return `<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;padding:6px 0;border-bottom:1px solid var(--md-sys-color-outline-variant);font-size:12.5px;">
+        <div>
+          <span class="mono" style="color:var(--md-sys-color-primary);font-weight:700;">${escAttr(c.code)}</span>
+          <span style="color:var(--md-sys-color-on-surface);"> — ${escAttr(c.desc)}</span>
+        </div>
+        ${meta ? `<span class="m3-badge pass" style="flex-shrink:0;">${escAttr(meta)}</span>` : ""}
+      </div>`;
+    }).join("");
+
+    return `<div class="m3-sem-card" style="gap:6px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong style="color:var(--md-sys-color-primary);font-size:13.5px;">
+          ${g.year ? `Year ${escAttr(g.year)} • ` : ""}${escAttr(g.ay)} • ${escAttr(g.sem)}
+        </strong>
+        <span class="m3-badge warn">${g.courses.size} course${g.courses.size === 1 ? "" : "s"}</span>
+      </div>
+      <div>${list}</div>
+    </div>`;
+  }).join("");
+
+  return `${statsHtml}<div style="display:flex;flex-direction:column;gap:10px;margin-bottom:16px;">${groupCards}</div>`;
+}
     async function openBreakdown(path,title){
       const m=document.getElementById("modal"),b=document.getElementById("modalBody");document.getElementById("modalTitle").textContent=title;m.classList.add("open");currentHandoutData=null;selectedCos.clear();
       const k=`breakdown:${path}`,stop=prefetchCache.has(k)?()=>{}:startSmartLoader(b,"Fetching Detailed Breakdown...");
       try{
         const d=await getCachedOrFetch(k,()=>apiCall(`/api/breakdown?path=${encodeURIComponent(path)}`),false);
-        stop();currentHandoutData=d;if(d.title)document.getElementById("modalTitle").textContent=d.title;
+        stop();currentHandoutData=d;if(d.title&&d.title!=="Evaluation Details")document.getElementById("modalTitle").textContent=d.title;
         let h="";
         if(d.mode==="handout"){
           const s=new Set(),add=v=>{const c=(v||"").trim().toUpperCase();if(/^CO\d+$/i.test(c))s.add(c);};
@@ -363,6 +574,7 @@
           h+=`<div class="handout-actions"><button type="button" class="m3-btn m3-btn-tonal m3-btn-sm" onclick="copyFullSyllabus()"><span class="material-symbols-rounded" style="font-size:16px;">content_copy</span>1. Copy Full Syllabus</button><button type="button" class="m3-btn m3-btn-tonal m3-btn-sm" onclick="toggleCoSelector()"><span class="material-symbols-rounded" style="font-size:16px;">checklist</span>2. Copy Lecture Delivery Plan</button><div id="coPickerBox" class="co-picker hidden"><div class="co-chips-row"><span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);font-weight:600;">Select COs:</span>${cos.length?cos.map(x=>`<button type="button" class="co-btn" data-co="${escAttr(x)}" onclick="toggleCoSelection('${escJs(x)}')">${escAttr(x)}</button>`).join(""):`<span style="font-size:12px;color:var(--md-status-warn);">No CO rows found</span>`}${cos.length?`<button type="button" class="m3-btn m3-btn-outlined m3-btn-sm" onclick='selectAllCos(${JSON.stringify(cos)})'>Toggle All</button>`:""}<button type="button" class="m3-btn m3-btn-filled m3-btn-sm" id="copySelectedCosBtn" disabled onclick="copySelectedCoTopics()">Copy Selected Topics (0)</button></div><div class="topic-preview-box" id="selectedTopicsPreview"><span style="color:var(--md-sys-color-on-surface-variant);">Select one or more COs above (e.g. CO1, CO2) to preview and copy their topics.</span></div></div></div>`;
         }
         if(d.rows&&d.rows.length)h+=d.rows.filter(r=>r.label!=="University ID"&&r.label!=="Sname").map(r=>`<div class="kv-row"><span style="color:var(--md-sys-color-on-surface-variant);">${escAttr(r.label)}</span><strong style="text-align:right;max-width:65%;">${escAttr(r.value)}</strong></div>`).join("");
+        if(d.table_rows&&d.table_rows.length&&Array.isArray(d.headers)){h+=buildCoursesSummaryHtml(d.headers,d.table_rows);}
         if(d.table_rows&&d.table_rows.length)h+=`<h4 style="color:var(--md-sys-color-primary);margin:16px 0 8px;font-size:14.5px;">${d.mode==="handout"?"Course Outcomes (CO)":"Details"}</h4><div class="m3-table-container"><table><thead><tr>${d.headers.map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${d.table_rows.map(r=>`<tr>${r.map((x,i)=>`<td data-label="${escAttr(d.headers[i]||"")}">${escAttr(x)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
         if(d.delivery_rows&&d.delivery_rows.length)h+=`<h4 style="color:var(--md-sys-color-primary);margin:16px 0 8px;font-size:14.5px;">Lecture Delivery Plan</h4><div class="m3-table-container"><table><thead><tr>${d.delivery_headers.map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${d.delivery_rows.map(r=>`<tr>${r.map((x,i)=>`<td data-label="${escAttr(d.delivery_headers[i]||"")}">${escAttr(x)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
         b.innerHTML=h||`<p style="color:var(--md-sys-color-on-surface-variant);">No details found.</p>`;
@@ -618,5 +830,9 @@
     }
 
     populateSelects();
-    if(getCookies()){showApp();loadCgpa(false);}else showLogin(false);
-  
+    if(getCookies()){showApp();switchTab("profile");}else showLogin(false);
+    if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./sw.js").catch(() => {});
+  });
+}
