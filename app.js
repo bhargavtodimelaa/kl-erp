@@ -184,7 +184,13 @@ document.getElementById("loginForm").addEventListener("submit",async e=>{
 function logout(){internalsCalcGeneration++;localStorage.removeItem("kl_erp_cookies");prefetchCache.clear();inflightRequests.clear();showLogin(false);}
 
 function switchTab(t){
-  document.querySelectorAll(".m3-nav-chip[data-tab]").forEach(b=>b.classList.toggle("active",b.dataset.tab===t));
+  document.querySelectorAll(".m3-nav-chip[data-tab]").forEach(b=>{
+    const on = b.dataset.tab === t;
+    b.classList.toggle("active", on);
+    if(on && window.innerWidth <= 768){
+      b.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+    }
+  });
   for(const n of["cgpa","endexam","internals","attendance","timetable","seating","feedues","feeorders","handouts","profile"]){
     const el=document.getElementById(`tab-${n}`);
     if(n===t){el.classList.remove("hidden");el.classList.remove("anim-in");void el.offsetWidth;el.classList.add("anim-in");}else el.classList.add("hidden");
