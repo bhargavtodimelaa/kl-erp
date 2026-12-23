@@ -358,3 +358,10 @@ tbody tr:hover td{background:#f6f3ff}
 .dash-item.is-past { opacity: 0.62; }
 .tt-period-time { display: block; font-size: 10px; font-weight: 600; color: var(--md-sys-color-on-surface-variant); margin-top: 2px; letter-spacing: 0; text-transform: none; }
 .tt-faculty { font-size: 10.5px; color: var(--md-sys-color-primary); font-weight: 600; margin-top: 2px; line-height: 1.25; }
+.tt-course-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+  line-height: 1.25;
+  margin-top: 2px;
+}
