@@ -305,7 +305,8 @@ function switchTab(t){
         box.innerHTML=`<div class="m3-table-container keep-grid"><table><thead><tr><th>Day</th>${headCols}</tr></thead><tbody>${d.days.map(y=>`<tr><td style="font-weight:700;color:var(--md-sys-color-primary);white-space:nowrap;">${escAttr(y.day)}</td>${y.slots.map(t=>{
           if(t.empty)return `<td style="color:var(--md-sys-color-outline);">—</td>`;
           const fac=getFacultyForSlot(t.code,t.ltps);
-          return `<td><div class="slot-card slot-${escAttr(t.ltps)}"><div class="mono" style="font-weight:700;font-size:12.5px;color:var(--md-sys-color-on-surface);">${escAttr(t.code)} [${escAttr(t.ltps)}]</div><div style="font-size:11.5px;color:var(--md-sys-color-on-surface-variant);">${escAttr(t.section)} • ${escAttr(t.room)}</div>${fac?`<div class="tt-faculty">${escAttr(fac)}</div>`:""}</div></td>`;
+          const cname=getCourseNameForCode(t.code);
+          return `<td><div class="slot-card slot-${escAttr(t.ltps)}"><div class="mono" style="font-weight:700;font-size:12.5px;color:var(--md-sys-color-on-surface);">${escAttr(t.code)} [${escAttr(t.ltps)}]</div>${cname?`<div class="tt-course-name">${escAttr(cname)}</div>`:""}<div style="font-size:11.5px;color:var(--md-sys-color-on-surface-variant);">${escAttr(t.section)} • ${escAttr(t.room)}</div>${fac?`<div class="tt-faculty">${escAttr(fac)}</div>`:""}</div></td>`;
         }).join("")}</tr>`).join("")}</tbody></table></div>`;
       }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadTimetable(false)");}
     }
@@ -917,13 +918,13 @@ const PERIOD_TIMINGS = {
   2:  { start: "08:00", end: "08:50" },
   3:  { start: "09:20", end: "10:10" },
   4:  { start: "10:10", end: "11:00" },
-  5:  { start: "11:00", end: "11:55" },
-  6:  { start: "11:55", end: "12:50" },
+  5:  { start: "11:10", end: "12:00" }, // 50 min (10m break after P4)
+  6:  { start: "12:00", end: "12:50" }, // 50 min
   7:  { start: "12:50", end: "13:50" }, // lunch break
-  8:  { start: "13:50", end: "14:40" },
-  9:  { start: "14:40", end: "15:30" },
-  10: { start: "15:30", end: "16:20" },
-  11: { start: "16:20", end: "17:10" },
+  8:  { start: "13:50", end: "14:40" }, // 50 min
+  9:  { start: "14:50", end: "15:40" }, // 50 min (10m break after P8)
+  10: { start: "15:50", end: "16:40" }, // 50 min (10m break after P9)
+  11: { start: "16:40", end: "17:30" }, // 50 min
 };
 let dashTimerInterval = null;
 let latestTimetableData = null;
@@ -1082,11 +1083,40 @@ function renderDashboardSnapshot() {
 
   const now = new Date();
   const nowSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+  const dayIdx = now.getDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
+  const dayNamesFull = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const dayShort = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][dayIdx];
+  const todayName = dayNamesFull[dayIdx];
   const dayLabel = now.toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "short" });
+  const lt = getLatestTerm();
+  const termBadge = lt ? `<span class="m3-badge warn" style="margin-left:6px;">${escAttr(lt.ay)} • ${escAttr(lt.sem)}</span>` : "";
+
+  // 1. Sunday check
+  if (dayIdx === 0) {
+    box.innerHTML = `<div class="dash-hero done">
+      <div class="dash-status-row">
+        <span class="dash-live-pill done">Sunday Holiday</span>
+        <span class="dash-meta">${escAttr(dayLabel)} ${termBadge}</span>
+      </div>
+      <div class="dash-course-title">It's Sunday! No classes today</div>
+      <div class="dash-meme">Rest up, catch up on sleep, or ship a side project 😎</div>
+    </div>`;
+    return;
+  }
+
+  // 2. Check if this weekday exists in the fetched timetable (branch off if missing)
+  const dayObj = (latestTimetableData.days || []).find(d => d.day.toLowerCase().startsWith(dayShort));
   const blocks = getTodayBlocks(latestTimetableData);
 
-  if (!blocks.length) {
-    box.innerHTML = `<div class="dash-hero done"><div class="dash-status-row"><span class="dash-live-pill done">Free Day</span><span class="dash-meta">${escAttr(dayLabel)}</span></div><div class="dash-course-title">No classes scheduled today</div><div class="dash-meme">Go sleep, code, or touch grass 🌱</div></div>`;
+  if (!dayObj || !blocks.length) {
+    box.innerHTML = `<div class="dash-hero done">
+      <div class="dash-status-row">
+        <span class="dash-live-pill done">Branch Off</span>
+        <span class="dash-meta">${escAttr(dayLabel)} ${termBadge}</span>
+      </div>
+      <div class="dash-course-title">No classes today — you have Branch Off!</div>
+      <div class="dash-meme">Your ${escAttr(todayName)} isn't on the timetable. Enjoy the extra day off 🎉</div>
+    </div>`;
     return;
   }
 
