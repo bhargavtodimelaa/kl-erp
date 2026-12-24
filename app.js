@@ -922,7 +922,7 @@ const PERIOD_TIMINGS = {
   6:  { start: "12:00", end: "12:50" }, // 50 min
   7:  { start: "12:50", end: "13:50" }, // lunch break
   8:  { start: "13:50", end: "14:40" }, // 50 min
-  9:  { start: "14:50", end: "15:40" }, // 50 min (10m break after P8)
+  9:  { start: "14:50", end: "15:30" }, // 50 min (10m break after P8)
   10: { start: "15:50", end: "16:40" }, // 50 min (10m break after P9)
   11: { start: "16:40", end: "17:30" }, // 50 min
 };
