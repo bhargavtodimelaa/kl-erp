@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
-  <title>KL ERP — Made with love </title>
+  <title>KL ERP — Made by Bhargav</title>
   <!-- SEO meta tags -->
   <meta name="description" content="KL ERP is an unofficial student-built client for KL University students. View CGPA, attendance, internals, end exam results, timetable, seating, fees and handouts. Built with love by Bhargav Todimela." />
   
@@ -38,6 +38,13 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="KL ERP">
 <link rel="apple-touch-icon" href="./icon-192.png">
+<!-- Right before </head> -->
+<script>
+  try {
+    const t = localStorage.getItem("kl_erp_theme") || "light";
+    document.documentElement.setAttribute("data-theme", t);
+  } catch {}
+</script>
 </head>
 <body>
   <div id="globalLinearProgress" class="m3-linear-progress top-global-progress" role="progressbar" aria-label="Loading">
@@ -84,7 +91,8 @@
       </div>
     </div>
     <footer class="app-footer">
-      <span>Made with love out of curiosity in just 1 day</span>
+      <span><strong>Made by Bhargav</strong></span>
+      <span style="font-size:11.5px;opacity:0.85;">Last updated: 11 AM 28-12-2026 (bug fixes if any will be resolved only on holidays)</span>
     </footer>
   </div>
 
@@ -96,10 +104,16 @@
           <div class="student-avatar" id="studentAvatar">KL</div>
           <div>
             <div class="student-name" id="studentHeader">KL ERP Student Portal</div>
-            <div class="student-meta" id="studentSub">Made with love by Bhargav out of curiosity • B.Tech 2nd Year, KLU</div>
+            <div class="student-meta" id="studentSub">Made with by Bhargav out of curiosity • B.Tech 2nd Year, KLU</div>
           </div>
         </div>
-        <button class="m3-btn m3-btn-danger m3-btn-sm" onclick="logout()"><span class="material-symbols-rounded" style="font-size:17px;">logout</span>Sign Out</button>
+        <div class="top-bar-actions">
+          <button type="button" class="m3-btn m3-btn-outlined m3-btn-sm" id="themeToggleBtn" onclick="toggleTheme()" aria-label="Toggle light and dark mode">
+            <span class="material-symbols-rounded" id="themeToggleIcon">dark_mode</span>
+            <span id="themeToggleLabel">Dark</span>
+          </button>
+          <button class="m3-btn m3-btn-danger m3-btn-sm" onclick="logout()"><span class="material-symbols-rounded" style="font-size:17px;">logout</span>Sign Out</button>
+        </div>
       </div>
       <nav class="m3-nav-strip" aria-label="ERP Sections">
         <button class="m3-nav-chip active" data-tab="dashboard" onclick="switchTab('dashboard')"><span class="material-symbols-rounded">dashboard</span>Dashboard</button>
@@ -227,7 +241,7 @@
   <div id="profileContent"></div>
 </section>
     <footer class="app-footer">
-      <span>Made with love</span>
+      <span><strong>Made by Bhargav</strong> • Last updated: 11 AM 28-12-2026 (bug fixes if any will be resolved only on holidays)</span>
       <span style="font-size:11.5px;opacity:0.85;">Unofficial Student Client • Verify critical records on newerp.kluniversity.in</span>
     </footer>
     <p>
@@ -249,4 +263,5 @@
   <div id="toast" class="m3-snackbar hidden" role="status" aria-live="polite"></div>
 
   <script src="app.js"></script>
+  </body>
 </html>
