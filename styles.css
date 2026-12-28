@@ -1221,3 +1221,244 @@ h1, h2, h3, h4, p, ul { margin: 0; }
     box-shadow: 0 10px 28px rgba(15, 23, 42, 0.16);
   }
 }
+/* ===== Mobile Polish (<= 768px) ===== */
+@media (max-width: 768px) {
+  body {
+    padding-bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+    font-size: 13.5px;
+  }
+
+  .app-shell {
+    padding: 10px 10px 24px;
+    gap: 12px;
+  }
+
+  /* Compact top bar: keep avatar + title clean, stack actions neatly if tight */
+  .m3-top-app-bar {
+    padding: 12px;
+    border-radius: 14px;
+  }
+  .top-bar-header {
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .student-avatar {
+    width: 34px;
+    height: 34px;
+    font-size: 12px;
+    border-radius: 10px;
+  }
+  .student-name {
+    font-size: 14px;
+    white-space: normal;
+    line-height: 1.25;
+  }
+  .student-meta {
+    font-size: 11px;
+  }
+  .top-bar-actions {
+    gap: 6px;
+  }
+  .top-bar-actions .m3-btn-sm {
+    padding: 5px 8px;
+    font-size: 11px;
+  }
+  /* Hide "Dark"/"Light" text on very narrow phones so header never overflows */
+  #themeToggleLabel {
+    display: none;
+  }
+
+  /* Floating bottom nav bar */
+  .m3-nav-strip {
+    left: 8px;
+    right: 8px;
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    padding: 6px;
+    gap: 4px;
+    border-radius: 18px;
+  }
+  .m3-nav-chip {
+    padding: 8px 11px;
+    font-size: 11.5px;
+    gap: 5px;
+    border-radius: 12px;
+  }
+
+  /* 2-column compact stats grid */
+  .stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .m3-stat-card,
+  .m3-sem-card {
+    padding: 11px 12px;
+    border-radius: 12px;
+  }
+  .stat-label {
+    font-size: 10px;
+  }
+  .stat-val {
+    font-size: 18px;
+  }
+
+  /* Clean 2-col/full-width toolbar */
+  .m3-toolbar-card {
+    padding: 11px;
+    gap: 8px;
+  }
+  .m3-toolbar-card .field-col {
+    flex: 1 1 calc(50% - 4px);
+    min-width: 0;
+  }
+  .m3-toolbar-card > div:not(.field-col) {
+    flex: 1 1 calc(50% - 4px);
+  }
+  .m3-toolbar-card > div:not(.field-col) .m3-btn {
+    width: 100%;
+    padding: 9px 10px;
+    font-size: 12px;
+  }
+
+  /* Turn data tables into stacked mobile cards (keep Timetable as scrollable grid) */
+  .m3-table-container:not(.keep-grid) {
+    background: transparent;
+    border: none;
+    max-height: none;
+    overflow: visible;
+  }
+  .m3-table-container:not(.keep-grid) table,
+  .m3-table-container:not(.keep-grid) tbody,
+  .m3-table-container:not(.keep-grid) tr,
+  .m3-table-container:not(.keep-grid) td {
+    display: block;
+    width: 100%;
+  }
+  .m3-table-container:not(.keep-grid) thead {
+    display: none;
+  }
+  .m3-table-container:not(.keep-grid) tbody tr {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-hairline);
+    border-radius: 14px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
+  }
+  .m3-table-container:not(.keep-grid) tbody tr:hover {
+    background: var(--bg-surface);
+  }
+  .m3-table-container:not(.keep-grid) tbody td {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border-hairline);
+    text-align: right;
+    word-break: break-word;
+  }
+  .m3-table-container:not(.keep-grid) tbody td:last-child {
+    border-bottom: none;
+    padding-bottom: 2px;
+  }
+  .m3-table-container:not(.keep-grid) tbody td::before {
+    content: attr(data-label);
+    flex-shrink: 0;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: var(--md-sys-color-on-surface-variant);
+    text-align: left;
+    padding-top: 1px;
+  }
+  .m3-table-container:not(.keep-grid) tbody td > div {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+
+  /* Timetable keeps horizontal scroll cleanly */
+  .m3-table-container.keep-grid {
+    border-radius: 12px;
+    max-height: 68vh;
+  }
+  .slot-card {
+    min-width: 118px;
+    padding: 6px 8px;
+  }
+
+  /* Dashboard hero */
+  .dash-hero {
+    padding: 14px;
+    border-radius: 14px;
+  }
+  .dash-course-title {
+    font-size: 16px;
+  }
+  .dash-timer {
+    font-size: 24px;
+  }
+  .dash-item {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 11px 12px;
+  }
+
+  /* Section header */
+  .section-title {
+    font-size: 15.5px;
+  }
+
+  /* Grids & Calculators */
+  .sem-grid,
+  .cond-grid,
+  .calc-grid {
+    grid-template-columns: 1fr;
+  }
+  .cond-panel,
+  .calc-panel {
+    padding: 12px;
+    border-radius: 14px;
+  }
+  .bunk-row {
+    flex-wrap: wrap;
+  }
+
+  /* Key-value rows (Profile / Breakdown modal) */
+  .kv-row {
+    font-size: 12.5px;
+    padding: 8px 10px;
+  }
+
+  /* Modal feels like a clean bottom sheet on mobile */
+  .m3-dialog-scrim {
+    align-items: flex-end;
+    padding: 0;
+  }
+  .m3-dialog {
+    max-width: 100%;
+    max-height: 88vh;
+    border-radius: 20px 20px 0 0;
+    border-bottom: none;
+  }
+  .m3-dialog-header,
+  .m3-dialog-footer {
+    padding: 12px 14px;
+  }
+  .m3-dialog-body {
+    padding: 12px 14px;
+  }
+
+  /* Login screen */
+  .login-card {
+    padding: 20px 16px;
+    border-radius: 16px;
+  }
+  .app-footer {
+    font-size: 11px;
+    padding: 14px 8px 6px;
+  }
+}
