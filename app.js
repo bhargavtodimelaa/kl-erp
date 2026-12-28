@@ -107,7 +107,12 @@
         if(d.cookies)setCookies(d.cookies);
         if(d.alreadyLoggedIn){stop();showApp();switchTab("dashboard");return;}
         loginMeta=d.formMeta;
-        if(d.captchaDataUrl){document.getElementById("captchaWrap").classList.remove("hidden");document.getElementById("captchaImg").src=d.captchaDataUrl;}
+        if(d.captchaDataUrl){
+  document.getElementById("captchaWrap").classList.remove("hidden");
+  document.getElementById("captchaImg").src=d.captchaDataUrl;
+  const u=document.getElementById("username"),p=document.getElementById("password"),c=document.getElementById("captchaInput");
+  if(u&&p&&c&&u.value&&p.value)setTimeout(()=>c.focus(),60);
+}
       }catch(e){err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(e.message))}</span><button type="button" class="m3-btn m3-btn-filled m3-btn-sm" onclick="initLogin(true,false)">Retry</button></div>`;err.classList.remove("hidden");}
       finally{stop();if(refBtn)refBtn.disabled=false;}
     }
@@ -119,12 +124,76 @@
       const stop=startLoginBanner(banner,"Authenticating with KL ERP servers...");
       try{
         const d=await apiCall("/api/login",{method:"POST",body:JSON.stringify({username:document.getElementById("username").value.trim(),password:document.getElementById("password").value,captcha:document.getElementById("captchaInput").value.trim(),formMeta:loginMeta})},{retries:1,timeoutMs:24000});
-        if(d.cookies)setCookies(d.cookies);prefetchCache.clear();inflightRequests.clear();stop();showApp();switchTab("dashboard");
+        clearSessionState();
+        if(d.cookies)setCookies(d.cookies);
+        stop();showApp();switchTab("dashboard");
       }catch(x){stop();err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(x.message))}</span></div>`;err.classList.remove("hidden");document.getElementById("captchaInput").value="";initLogin(false,true);}
       finally{btn.disabled=false;txt.textContent="Sign In";}
     });
 
-    function logout(){internalsCalcGeneration++;localStorage.removeItem("kl_erp_cookies");prefetchCache.clear();inflightRequests.clear();showLogin(false);}
+    function clearSessionState() {
+      internalsCalcGeneration++;
+      clearInterval(dashTimerInterval);
+      dashTimerInterval = null;
+
+      localStorage.removeItem("kl_erp_cookies");
+      localStorage.removeItem(FACULTY_STORAGE_KEY);
+      localStorage.removeItem(LATEST_TERM_STORAGE_KEY);
+
+      prefetchCache.clear();
+      inflightRequests.clear();
+
+      latestTimetableData = null;
+      latestTermApplied = false;
+      attTermApplied = false;
+      eeTermApplied = false;
+      latestAttendanceData = null;
+      latestConsolidatedSubjects = [];
+      latestInternalsData = null;
+      currentHandoutData = null;
+      selectedCos.clear();
+      bunkState = {};
+
+      for (const id of [
+        "dashContent", "eeContent", "intContent", "attContent",
+        "ttContent", "seatingContent", "feeDuesContent",
+        "feeOrdersContent", "hoContent", "profileContent"
+      ]) {
+        const el = document.getElementById(id);
+        if (el) {
+          el.innerHTML = "";
+          delete el.dataset.loadedKey;
+        }
+      }
+
+      const cgpaMain = document.getElementById("cgpaMain");
+      if (cgpaMain) {
+        cgpaMain.classList.add("hidden");
+        delete cgpaMain.dataset.rendered;
+      }
+
+      const sh = document.getElementById("studentHeader");
+      const ss = document.getElementById("studentSub");
+      const sa = document.getElementById("studentAvatar");
+      if (sh) sh.textContent = "KL ERP Student";
+      if (ss) ss.innerHTML = "<strong>Made by Bhargav</strong>";
+      if (sa) sa.textContent = "KL";
+
+      for (const [pid, bid] of [
+        ["condStatusPanel", "toggleCondBtn"],
+        ["bunkCalcPanel", "toggleBunkBtn"],
+        ["multiCalcPanel", "toggleMultiBtn"]
+      ]) {
+        const panel = document.getElementById(pid);
+        const btn = document.getElementById(bid);
+        if (panel) panel.classList.add("hidden");
+        if (btn) { btn.classList.remove("m3-btn-tonal"); btn.classList.add("m3-btn-outlined"); }
+      }
+
+      if (typeof populateSelects === "function") populateSelects();
+    }
+
+    function logout(){clearSessionState();showLogin(false);}
 
 function switchTab(t){
       document.querySelectorAll(".m3-nav-chip[data-tab]").forEach(b=>{
@@ -141,7 +210,32 @@ function switchTab(t){
       }
       if(t==="dashboard")loadDashboard(false);
       if(t==="cgpa")loadCgpa(false);
-      if(t==="endexam")loadEndExam(false);
+      if(t==="endexam"){
+        if(!eeTermApplied){
+          ensureFacultyCacheLoaded(false).then(()=>{
+            if(!eeTermApplied&&getLatestTerm()){
+              applyPreviousTermToSelect("eeAy","eeSem");
+              eeTermApplied=true;
+            }
+            loadEndExam(false);
+          });
+        }else{
+          loadEndExam(false);
+        }
+      }
+      if(t==="attendance"){
+        if(!attTermApplied){
+          ensureFacultyCacheLoaded(false).then(()=>{
+            if(!attTermApplied&&getLatestTerm()){
+              applyLatestTermToSelect("attAy","attSem");
+              attTermApplied=true;
+            }
+            loadAttendance(false);
+          });
+        }else{
+          loadAttendance(false);
+        }
+      }
       if(t==="seating")loadSeating(false);
       if(t==="feedues")loadFeeDues(false);
       if(t==="feeorders")loadFeeOrders(false);
@@ -157,7 +251,7 @@ function switchTab(t){
         stop();if(fresh)endGlobalProgress();lEl.innerHTML="";mEl.classList.remove("hidden");mEl.dataset.rendered="1";
         const s=d.stats,name=s.student_name||"KL ERP Student";
         document.getElementById("studentHeader").textContent=name;
-        document.getElementById("studentSub").textContent=s.university_id?`${s.university_id} • Made with love by Bhargav out of curiosity`:"Made with love by Bhargav out of curiosity • B.Tech 2nd Year, KLU";
+        document.getElementById("studentSub").innerHTML=s.university_id?`${escAttr(s.university_id)} • <strong>Made by Bhargav</strong>`:"<strong>Made by Bhargav</strong>";
         document.getElementById("studentAvatar").textContent=name.split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join("")||"KL";
         document.getElementById("cgpaStats").innerHTML=`<div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">grade</span>Cumulative GPA</div><div class="stat-val ok">${escAttr(s.cgpa)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">verified</span>Credits (Obt / Reg)</div><div class="stat-val">${escAttr(s.obtained_credits)} / ${escAttr(s.registered_credits)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">functions</span>Cumulative Points</div><div class="stat-val">${escAttr(s.cumulative_points)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">hourglass_empty</span>Awaiting Credits</div><div class="stat-val">${escAttr(s.awaiting_credits)}</div></div>`;
         document.getElementById("cgpaSems").innerHTML=d.semesters.map(sem=>`<div class="m3-sem-card"><div style="color:var(--md-sys-color-primary);font-weight:700;font-size:13px;">${escAttr(sem.label)}</div><div style="font-size:22px;font-weight:700;color:var(--md-status-ok);">${escAttr(sem.sgpa)} <span style="font-size:12px;font-weight:600;color:var(--md-sys-color-on-surface-variant);">SGPA</span></div><div style="font-size:12.5px;color:var(--md-sys-color-on-surface-variant);">${escAttr(sem.courses_count)} Courses • ${escAttr(sem.credits)} Cr • ${escAttr(sem.points)} Pts</div></div>`).join("");
@@ -413,7 +507,7 @@ async function loadProfile(fresh=false){
 
     const initials=(d.name||"KL").split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join("")||"KL";
     if(d.name)document.getElementById("studentHeader").textContent=d.name;
-if(d.university_id)document.getElementById("studentSub").textContent=`${d.university_id} • Made with love by Bhargav out of curiosity`;
+if(d.university_id)document.getElementById("studentSub").innerHTML=`${escAttr(d.university_id)} • <strong>Made by Bhargav</strong>`;
 document.getElementById("studentAvatar").textContent=initials;
     const coursesTab=(d.tabs||[]).find(t=>t.label.trim().toLowerCase()==="courses");
     let h="";
@@ -870,6 +964,8 @@ function buildCoursesSummaryHtml(headers, rows) {
 const FACULTY_STORAGE_KEY = "kl_erp_faculty_map_v1";
 const LATEST_TERM_STORAGE_KEY = "kl_erp_latest_term_v1";
 let latestTermApplied = false;
+let attTermApplied = false;
+let eeTermApplied = false;
 
 function getSemRank(s) {
   const l = String(s || "").toLowerCase();
@@ -913,6 +1009,38 @@ function applyLatestTermToSelect(ayId, semId) {
     if (matchSem) semEl.value = matchSem.value;
   }
 }
+
+function applyPreviousTermToSelect(ayId, semId) {
+  const latest = getLatestTerm();
+  if (!latest || !latest.ay || !latest.sem) return;
+
+  const ayEl = document.getElementById(ayId);
+  const semEl = document.getElementById(semId);
+  const targetAy = latest.ay.replace(/\s+/g, "").toLowerCase();
+  const ayIdx = AY_OPTIONS.findIndex(([, label]) => {
+    const l = label.replace(/\s+/g, "").toLowerCase();
+    return l.includes(targetAy) || targetAy.includes(l);
+  });
+
+  const curRank = getSemRank(latest.sem);
+  let prevAyCode = ayIdx >= 0 ? AY_OPTIONS[ayIdx][0] : getDefaultAyCode();
+  let prevSemVal = "1";
+
+  if (curRank === 3) {
+    prevSemVal = "2"; // Summer / Term3 -> Even Sem (same AY)
+  } else if (curRank === 2) {
+    prevSemVal = "1"; // Even Sem -> Odd Sem (same AY)
+  } else if (curRank === 1) {
+    if (ayIdx >= 0 && ayIdx + 1 < AY_OPTIONS.length) {
+      prevAyCode = AY_OPTIONS[ayIdx + 1][0];
+    }
+    prevSemVal = "2"; // Odd Sem -> Even Sem (previous AY)
+  }
+
+  if (ayEl) ayEl.value = prevAyCode;
+  if (semEl) semEl.value = prevSemVal;
+}
+
 const PERIOD_TIMINGS = {
   1:  { start: "07:10", end: "08:00" },
   2:  { start: "08:00", end: "08:50" },
@@ -922,7 +1050,7 @@ const PERIOD_TIMINGS = {
   6:  { start: "12:00", end: "12:50" }, // 50 min
   7:  { start: "12:50", end: "13:50" }, // lunch break
   8:  { start: "13:50", end: "14:40" }, // 50 min
-  9:  { start: "14:50", end: "15:30" }, // 50 min (10m break after P8)
+  9:  { start: "14:50", end: "15:40" }, // 50 min (10m break after P8)
   10: { start: "15:50", end: "16:40" }, // 50 min (10m break after P9)
   11: { start: "16:40", end: "17:30" }, // 50 min
 };
@@ -1019,7 +1147,7 @@ async function ensureFacultyCacheLoaded(forceCourses = false) {
   } catch (err) {
     console.warn("ensureFacultyCacheLoaded failed:", err);
   }
-}4
+}
 
 function getTodayBlocks(ttData) {
   if (!ttData || !Array.isArray(ttData.days)) return [];
@@ -1144,6 +1272,7 @@ function renderDashboardSnapshot() {
         ${ongoing.faculty ? `<span>Faculty: <strong>${escAttr(ongoing.faculty)}</strong></span>` : ""}
       </div>
       <div class="dash-timer">${fmtCountdown(leftSec)} <span style="font-size:13px;font-weight:600;color:var(--md-sys-color-on-surface-variant);">left in class</span></div>
+      <div class="dash-progress"><div class="dash-progress-fill" style="width:${Math.min(100, Math.max(0, ((nowSec - ongoing.startSec) / Math.max(1, ongoing.endSec - ongoing.startSec)) * 100)).toFixed(1)}%"></div></div>
       <div class="dash-meme">${escAttr(pickMeme("live", ongoing, leftSec / 60))}</div>
     </div>`;
   } else if (next) {
@@ -1208,7 +1337,11 @@ async function loadDashboard(fresh = false) {
     await ensureFacultyCacheLoaded(fresh);
     if (!latestTermApplied || fresh) {
       applyLatestTermToSelect("ttAy", "ttSem");
+      applyLatestTermToSelect("attAy", "attSem");
+      applyPreviousTermToSelect("eeAy", "eeSem");
       latestTermApplied = true;
+      attTermApplied = true;
+      eeTermApplied = true;
     }
     const ay = document.getElementById("ttAy").value;
     const sem = document.getElementById("ttSem").value;
@@ -1227,10 +1360,36 @@ async function loadDashboard(fresh = false) {
   }
 }
 
+/* ===== Theme Toggle (Default: Light) ===== */
+const THEME_STORAGE_KEY = "kl_erp_theme";
+
+function applyTheme(theme) {
+  const next = theme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", next);
+  try { localStorage.setItem(THEME_STORAGE_KEY, next); } catch {}
+
+  const icon = document.getElementById("themeToggleIcon");
+  const label = document.getElementById("themeToggleLabel");
+  if (icon) icon.textContent = next === "light" ? "dark_mode" : "light_mode";
+  if (label) label.textContent = next === "light" ? "Dark" : "Light";
+
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", next === "light" ? "#f4f6f9" : "#07080a");
+}
+
+function toggleTheme() {
+  const cur = document.documentElement.getAttribute("data-theme") || "light";
+  applyTheme(cur === "light" ? "dark" : "light");
+}
+
+applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || "light");
+
 populateSelects();
 if (getCookies()) { showApp(); switchTab("dashboard"); } else showLogin(false);
     if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./sw.js").catch(() => {});
+    navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" })
+      .then(reg => reg.update().catch(() => {}))
+      .catch(() => {});
   });
 }
