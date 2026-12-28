@@ -300,19 +300,16 @@ h1, h2, h3, h4, p, ul { margin: 0; }
   gap: 16px;
 }
 
-/* Top App Bar (OLED Glass) */
+/* Top App Bar (no backdrop-filter so position:fixed nav pins to viewport bottom on mobile) */
 .m3-top-app-bar {
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 14px 16px;
-  background: rgba(14, 16, 20, 0.82);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-lg);
 }
-
 .top-bar-header {
   display: flex;
   align-items: center;
