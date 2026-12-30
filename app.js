@@ -1,26 +1,40 @@
 /* KL ERP - app.js (split from index.html; original logic unchanged, calculators appended near the end) */
-    (function(){document.addEventListener("contextmenu",e=>e.preventDefault());document.addEventListener("keydown",e=>{const k=(e.key||"").toUpperCase();if(k==="F12"||(e.ctrlKey&&e.shiftKey&&["I","J","C","K"].includes(k))||(e.ctrlKey&&["U","S"].includes(k))||(e.metaKey&&e.altKey&&["I","J","C","U"].includes(k))){e.preventDefault();e.stopPropagation();return false;}},true);})();
-
     const API_BASE="https://kl-erp.bhargavtodimela4.workers.dev";
     const AY_OPTIONS=[["32","2027-2028"],["29","2026-2027"],["19","2025-2026"],["16","2024-2025"],["15","2023-2024"],["14","2022-2023"],["13","2021-2022"],["10","2020-2021"]];
     const SEM_FULL=[["1","Odd Sem"],["2","Even Sem"],["3","Summer Term"],["4","Term3"]];
     const MAX_FRESH_PER_MIN=5,FRESH_WINDOW_MS=60000,FRESH_STORAGE_KEY="kl_erp_fresh_timestamps";
     let loginMeta=null,currentHandoutData=null,selectedCos=new Set(),latestAttendanceData=null,latestConsolidatedSubjects=[],latestInternalsData=null,internalsCalcGeneration=0,activeGlobalRequests=0;
-    const prefetchCache=new Map(),inflightRequests=new Map();
+    const prefetchCache=new Map(),inflightRequests=new Map(),requestVersions=new Map();
+    let memoryFreshTimestamps=[],sessionGeneration=0;
 
     const apiUrl=p=>API_BASE+p;
-    const getCookies=()=>localStorage.getItem("kl_erp_cookies")||"";
-    const setCookies=c=>{if(c)localStorage.setItem("kl_erp_cookies",c);};
+    const storageGet=(key,fallback=null)=>{try{const value=localStorage.getItem(key);return value===null?fallback:value;}catch{return fallback;}};
+    const storageSet=(key,value)=>{try{localStorage.setItem(key,value);return true;}catch{return false;}};
+    const storageRemove=key=>{try{localStorage.removeItem(key);return true;}catch{return false;}};
+    const getCookies=()=>storageGet("kl_erp_cookies","")||"";
+    const setCookies=c=>{if(c)storageSet("kl_erp_cookies",c);};
     const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-    const escAttr=s=>String(s||"").replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/'/g,"&#39;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
-    const escJs=s=>String(s||"").replace(/\\/g,"\\\\").replace(/&/g,"&amp;").replace(/'/g,"\\'").replace(/"/g,"&quot;").replace(/\r/g,"\\r").replace(/\n/g,"\\n").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    const escAttr=s=>String(s??"").replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/'/g,"&#39;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    const escJs=s=>String(s??"").replace(/\\/g,"\\\\").replace(/&/g,"&amp;").replace(/'/g,"\\'").replace(/"/g,"&quot;").replace(/\r/g,"\\r").replace(/\n/g,"\\n").replace(/</g,"&lt;").replace(/>/g,"&gt;");
 
     function getDefaultAyCode(){const n=new Date(),y=n.getFullYear(),s=n.getMonth()+1>=6?y:y-1,f=AY_OPTIONS.find(([,x])=>x===`${s}-${s+1}`);return f?f[0]:"29";}
     function beginGlobalProgress(slow=false){activeGlobalRequests++;const b=document.getElementById("globalLinearProgress");if(b){b.classList.add("active");if(slow)b.classList.add("slow");}}
     function endGlobalProgress(){activeGlobalRequests=Math.max(0,activeGlobalRequests-1);if(activeGlobalRequests===0){const b=document.getElementById("globalLinearProgress");if(b)b.classList.remove("active","slow");}}
 
-    function getFreshTimestamps(){try{const r=JSON.parse(localStorage.getItem(FRESH_STORAGE_KEY)||"[]"),n=Date.now();return Array.isArray(r)?r.filter(t=>typeof t==="number"&&n-t<FRESH_WINDOW_MS):[];}catch{return[];}}
-    function consumeFreshQuota(){const n=Date.now(),v=getFreshTimestamps();if(v.length>=MAX_FRESH_PER_MIN){const o=Math.min(...v);return{allowed:false,waitSec:Math.max(1,Math.ceil((FRESH_WINDOW_MS-(n-o))/1000))};}v.push(n);localStorage.setItem(FRESH_STORAGE_KEY,JSON.stringify(v));return{allowed:true,remaining:MAX_FRESH_PER_MIN-v.length};}
+    function getFreshTimestamps(){
+      const now=Date.now();
+      try{
+        const parsed=JSON.parse(localStorage.getItem(FRESH_STORAGE_KEY)||"[]");
+        if(Array.isArray(parsed))memoryFreshTimestamps=parsed.filter(t=>typeof t==="number"&&now-t<FRESH_WINDOW_MS);
+      }catch{memoryFreshTimestamps=memoryFreshTimestamps.filter(t=>now-t<FRESH_WINDOW_MS);}
+      return memoryFreshTimestamps.slice();
+    }
+    function consumeFreshQuota(){
+      const now=Date.now(),timestamps=getFreshTimestamps();
+      if(timestamps.length>=MAX_FRESH_PER_MIN){const oldest=Math.min(...timestamps);return{allowed:false,waitSec:Math.max(1,Math.ceil((FRESH_WINDOW_MS-(now-oldest))/1000))};}
+      timestamps.push(now);memoryFreshTimestamps=timestamps;storageSet(FRESH_STORAGE_KEY,JSON.stringify(timestamps));
+      return{allowed:true,remaining:MAX_FRESH_PER_MIN-timestamps.length};
+    }
     function showToast(msg,warn=false){const t=document.getElementById("toast");t.innerHTML=`<span class="material-symbols-rounded" style="font-size:18px;">${warn?"warning":"check_circle"}</span><span>${escAttr(msg)}</span>`;t.className=warn?"m3-snackbar warn":"m3-snackbar";clearTimeout(window._toastTimer);window._toastTimer=setTimeout(()=>t.classList.add("hidden"),3400);}
 
     function renderLinearProgressMarkup(cls=""){return `<div class="m3-linear-progress ${cls}" role="progressbar" aria-label="Loading"><div class="m3-linear-bar primary"></div><div class="m3-linear-bar secondary"></div><div class="m3-linear-stop-dot"></div></div>`;}
@@ -54,17 +68,20 @@
 
     function formatLoginError(raw){const c=String(raw||"").trim(),l=c.toLowerCase();return(l.includes("incorrect username")||l.includes("incorrect password")||l.includes("verification code")||l.includes("captcha"))?"Incorrect University ID, password, or captcha. Please verify and try again.":(c||"Unable to sign in. Please check your credentials and connection.");}
     function classifyError(err){const m=String(err?.message||err||"Unknown network error"),l=m.toLowerCase();if(l.includes("session expired")||l.includes("401"))return{title:"Session Expired",detail:"Your KL ERP session timed out. Please sign in again.",retryable:false};if(l.includes("abort")||l.includes("timeout")||l.includes("504")||l.includes("502"))return{title:"KL ERP Server Timed Out",detail:"The upstream university server (newerp.kluniversity.in) took too long to respond.",retryable:true};if(l.includes("failed to fetch")||l.includes("networkerror")||l.includes("offline"))return{title:"Network Connection Lost",detail:"Unable to reach the gateway. Check your internet connection and retry.",retryable:true};if(l.includes("rate limit"))return{title:"Refresh Rate Limit",detail:m,retryable:false};return{title:"Unable to Load Data",detail:m,retryable:true};}
-    function renderErrorCard(container,err,retryFn){const i=classifyError(err);container.innerHTML=`<div class="m3-error-card"><div class="m3-error-card-info"><span class="material-symbols-rounded" style="font-size:24px;margin-top:2px;">error</span><div><div style="font-weight:700;font-size:15px;margin-bottom:2px;">${escAttr(i.title)}</div><div style="font-size:13px;opacity:0.92;">${escAttr(i.detail)}</div></div></div>${i.retryable&&retryFn?`<button class="m3-btn m3-btn-filled" onclick="${retryFn}"><span class="material-symbols-rounded">refresh</span>Retry Now</button>`:""}</div>`;}
+    function renderErrorCard(container,err,retryFn){if(err?.staleSession||err?.staleRequest)return;const i=classifyError(err);container.innerHTML=`<div class="m3-error-card"><div class="m3-error-card-info"><span class="material-symbols-rounded" style="font-size:24px;margin-top:2px;">error</span><div><div style="font-weight:700;font-size:15px;margin-bottom:2px;">${escAttr(i.title)}</div><div style="font-size:13px;opacity:0.92;">${escAttr(i.detail)}</div></div></div>${i.retryable&&retryFn?`<button class="m3-btn m3-btn-filled" onclick="${retryFn}"><span class="material-symbols-rounded">refresh</span>Retry Now</button>`:""}</div>`;}
 
     async function fetchWithTimeout(url,opts={},ms=22000){const c=new AbortController(),id=setTimeout(()=>c.abort(),ms);try{return await fetch(url,{...opts,signal:c.signal});}catch(e){if(e.name==="AbortError")throw new Error("Request timed out waiting for KL ERP server.");throw e;}finally{clearTimeout(id);}}
     async function apiCall(endpoint,opts={},cfg={}){
-      const maxRetries=typeof cfg.retries==="number"?cfg.retries:2,ms=cfg.timeoutMs||22000;let lastErr;
+      const generation=sessionGeneration,maxRetries=typeof cfg.retries==="number"?cfg.retries:2,ms=cfg.timeoutMs||22000;let lastErr;
       for(let attempt=0;attempt<=maxRetries;attempt++){
         try{
           if(attempt>0){const s=document.getElementById("activeLoaderSub");if(s)s.textContent=`Upstream hiccup — automatic retry ${attempt} of ${maxRetries}...`;await sleep(750*Math.pow(2,attempt-1));}
+          if(generation!==sessionGeneration){const e=new Error("The session changed while this request was running.");e.noRetry=true;e.staleSession=true;throw e;}
           const res=await fetchWithTimeout(apiUrl(endpoint),{...opts,headers:{"Content-Type":"application/json","X-ERP-Cookies":getCookies(),...(opts.headers||{})}},ms);
-          const nc=res.headers.get("X-ERP-Cookies");if(nc)setCookies(nc);
+          if(generation!==sessionGeneration){const e=new Error("The session changed while this request was running.");e.noRetry=true;e.staleSession=true;throw e;}
           let d;try{d=await res.json();}catch{throw new Error(`Invalid response received from server (HTTP ${res.status}).`);}
+          if(generation!==sessionGeneration){const e=new Error("The session changed while this request was running.");e.noRetry=true;e.staleSession=true;throw e;}
+          const nc=res.headers.get("X-ERP-Cookies");if(nc)setCookies(nc);
           if(d.needLogin||(res.status===401&&endpoint!=="/api/login")){showLogin();const ae=new Error("Session expired. Please sign in again.");ae.noRetry=true;throw ae;}
           if(!res.ok){const e=new Error(d.error||`Server returned status ${res.status}`);if(res.status>=400&&res.status<500&&res.status!==408&&res.status!==429)e.noRetry=true;throw e;}
           return d;
@@ -73,12 +90,18 @@
     }
 
     function getCachedOrFetch(key,fn,fresh=false){
-      if(fresh){const q=consumeFreshQuota();if(!q.allowed){const m=`Rate limit reached (max 5 server refreshes/min). Please wait ${q.waitSec}s before trying again.`;showToast(m,true);const e=new Error(m);e.noRetry=true;return Promise.reject(e);}prefetchCache.delete(key);inflightRequests.delete(key);showToast(`Fetching fresh data from server (${q.remaining} refreshes left this min)...`);}
+      if(fresh){const q=consumeFreshQuota();if(!q.allowed){const m=`Rate limit reached (max 5 server refreshes/min). Please wait ${q.waitSec}s before trying again.`;showToast(m,true);const e=new Error(m);e.noRetry=true;return Promise.reject(e);}requestVersions.set(key,(requestVersions.get(key)||0)+1);prefetchCache.delete(key);inflightRequests.delete(key);showToast(`Fetching fresh data from server (${q.remaining} refreshes left this min)...`);}
       if(prefetchCache.has(key))return Promise.resolve(prefetchCache.get(key));
       if(inflightRequests.has(key))return inflightRequests.get(key);
-      const p=fn().then(d=>{prefetchCache.set(key,d);inflightRequests.delete(key);return d;}).catch(e=>{inflightRequests.delete(key);throw e;});
+      const generation=sessionGeneration,version=requestVersions.get(key)||0;let p;
+      p=Promise.resolve().then(fn).then(d=>{
+        if(generation!==sessionGeneration){const e=new Error("The session changed while this request was running.");e.noRetry=true;e.staleSession=true;throw e;}
+        if(version!==(requestVersions.get(key)||0)){const e=new Error("A newer request replaced this response.");e.noRetry=true;e.staleRequest=true;throw e;}
+        prefetchCache.set(key,d);if(inflightRequests.get(key)===p)inflightRequests.delete(key);return d;
+      }).catch(e=>{if(inflightRequests.get(key)===p)inflightRequests.delete(key);throw e;});
       inflightRequests.set(key,p);return p;
     }
+    function isCurrentTermSelection(ayId,semId,ay,sem){return document.getElementById(ayId)?.value===ay&&document.getElementById(semId)?.value===sem;}
 
     function prefetchEndpoint(t){
       if(!getCookies())return;
@@ -94,11 +117,11 @@
       for(const i of["eeAy","intAy","attAy","ttAy","hoAy"])document.getElementById(i).innerHTML=AY_OPTIONS.map(([v,l])=>`<option value="${v}" ${v===d?"selected":""}>${l}</option>`).join("");
       for(const i of["eeSem","intSem","attSem","ttSem","hoSem"])document.getElementById(i).innerHTML=SEM_FULL.map(([v,l])=>`<option value="${v}" ${v==="1"?"selected":""}>${l}</option>`).join("");
     }
-    function showLogin(keepErr=false){internalsCalcGeneration++;document.getElementById("appView").classList.add("hidden");document.getElementById("loginView").classList.remove("hidden");initLogin(false,keepErr);}
+    function showLogin(keepErr=false){sessionGeneration++;internalsCalcGeneration++;document.getElementById("appView").classList.add("hidden");document.getElementById("loginView").classList.remove("hidden");initLogin(false,keepErr);}
     function showApp(){document.getElementById("loginView").classList.add("hidden");document.getElementById("appView").classList.remove("hidden");}
 
     async function initLogin(reset=false,keepErr=false){
-      if(reset)localStorage.removeItem("kl_erp_cookies");
+      if(reset)storageRemove("kl_erp_cookies");
       const err=document.getElementById("loginErr"),banner=document.getElementById("loginStatusBanner"),refBtn=document.getElementById("refreshCapBtn");
       if(!keepErr)err.classList.add("hidden");if(refBtn)refBtn.disabled=true;
       const stop=startLoginBanner(banner,"Connecting to KL ERP & fetching captcha...");
@@ -132,18 +155,21 @@
     });
 
     function clearSessionState() {
+      sessionGeneration++;
       internalsCalcGeneration++;
       clearInterval(dashTimerInterval);
       dashTimerInterval = null;
 
-      localStorage.removeItem("kl_erp_cookies");
-      localStorage.removeItem(FACULTY_STORAGE_KEY);
-      localStorage.removeItem(LATEST_TERM_STORAGE_KEY);
+      storageRemove("kl_erp_cookies");
+      storageRemove(FACULTY_STORAGE_KEY);
+      storageRemove(LATEST_TERM_STORAGE_KEY);
 
       prefetchCache.clear();
       inflightRequests.clear();
+      requestVersions.clear();
 
       latestTimetableData = null;
+      dashboardSelectedDay = null;
       latestTermApplied = false;
       attTermApplied = false;
       eeTermApplied = false;
@@ -196,6 +222,7 @@
     function logout(){clearSessionState();showLogin(false);}
 
 function switchTab(t){
+      if(t!=="dashboard"&&dashTimerInterval){clearInterval(dashTimerInterval);dashTimerInterval=null;}
       document.querySelectorAll(".m3-nav-chip[data-tab]").forEach(b=>{
         const on = b.dataset.tab === t;
         b.classList.toggle("active", on);
@@ -249,13 +276,13 @@ function switchTab(t){
       try{
         const d=await getCachedOrFetch("cgpa",()=>apiCall("/api/cgpa"),fresh);
         stop();if(fresh)endGlobalProgress();lEl.innerHTML="";mEl.classList.remove("hidden");mEl.dataset.rendered="1";
-        const s=d.stats,name=s.student_name||"KL ERP Student";
+        const s=d.stats&&typeof d.stats==="object"?d.stats:{},semesters=Array.isArray(d.semesters)?d.semesters:[],courses=Array.isArray(d.courses)?d.courses:[],name=String(s.student_name||"KL ERP Student");
         document.getElementById("studentHeader").textContent=name;
         document.getElementById("studentSub").innerHTML=s.university_id?`${escAttr(s.university_id)} • <strong>Made by Bhargav</strong>`:"<strong>Made by Bhargav</strong>";
         document.getElementById("studentAvatar").textContent=name.split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join("")||"KL";
         document.getElementById("cgpaStats").innerHTML=`<div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">grade</span>Cumulative GPA</div><div class="stat-val ok">${escAttr(s.cgpa)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">verified</span>Credits (Obt / Reg)</div><div class="stat-val">${escAttr(s.obtained_credits)} / ${escAttr(s.registered_credits)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">functions</span>Cumulative Points</div><div class="stat-val">${escAttr(s.cumulative_points)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">hourglass_empty</span>Awaiting Credits</div><div class="stat-val">${escAttr(s.awaiting_credits)}</div></div>`;
-        document.getElementById("cgpaSems").innerHTML=d.semesters.map(sem=>`<div class="m3-sem-card"><div style="color:var(--md-sys-color-primary);font-weight:700;font-size:13px;">${escAttr(sem.label)}</div><div style="font-size:22px;font-weight:700;color:var(--md-status-ok);">${escAttr(sem.sgpa)} <span style="font-size:12px;font-weight:600;color:var(--md-sys-color-on-surface-variant);">SGPA</span></div><div style="font-size:12.5px;color:var(--md-sys-color-on-surface-variant);">${escAttr(sem.courses_count)} Courses • ${escAttr(sem.credits)} Cr • ${escAttr(sem.points)} Pts</div></div>`).join("");
-        document.querySelector("#cgpaTable tbody").innerHTML=d.courses.map(c=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course Name" style="font-weight:500;">${escAttr(c.course_name)}</td><td data-label="Semester">${escAttr(c.academic_year)} (${escAttr(c.semester)})</td><td data-label="Grade"><span class="m3-badge ${c.grade==="F"?"fail":"pass"}">${escAttr(c.grade)}</span></td><td data-label="Points">${escAttr(c.grade_point)}</td><td data-label="Credits">${escAttr(c.credits)}</td><td data-label="Status"><span class="m3-badge ${c.promotion==="F"?"fail":"pass"}">${escAttr(c.promotion)}</span></td><td data-label="Details">${c.view_href?`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.view_href)}','${escJs(c.course_code)}')">View</button>`:"—"}</td></tr>`).join("");
+        document.getElementById("cgpaSems").innerHTML=semesters.map(sem=>`<div class="m3-sem-card"><div style="color:var(--md-sys-color-primary);font-weight:700;font-size:13px;">${escAttr(sem.label)}</div><div style="font-size:22px;font-weight:700;color:var(--md-status-ok);">${escAttr(sem.sgpa)} <span style="font-size:12px;font-weight:600;color:var(--md-sys-color-on-surface-variant);">SGPA</span></div><div style="font-size:12.5px;color:var(--md-sys-color-on-surface-variant);">${escAttr(sem.courses_count)} Courses • ${escAttr(sem.credits)} Cr • ${escAttr(sem.points)} Pts</div></div>`).join("");
+        document.querySelector("#cgpaTable tbody").innerHTML=courses.map(c=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course Name" style="font-weight:500;">${escAttr(c.course_name)}</td><td data-label="Semester">${escAttr(c.academic_year)} (${escAttr(c.semester)})</td><td data-label="Grade"><span class="m3-badge ${c.grade==="F"?"fail":"pass"}">${escAttr(c.grade)}</span></td><td data-label="Points">${escAttr(c.grade_point)}</td><td data-label="Credits">${escAttr(c.credits)}</td><td data-label="Status"><span class="m3-badge ${c.promotion==="F"?"fail":"pass"}">${escAttr(c.promotion)}</span></td><td data-label="Details">${c.view_href?`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.view_href)}','${escJs(c.course_code)}')">View</button>`:"—"}</td></tr>`).join("");
       }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(lEl,e,"loadCgpa(false)");}
     }
     function filterCgpaTable(){const q=document.getElementById("cgpaFilter").value.toLowerCase();document.querySelectorAll("#cgpaTable tbody tr").forEach(tr=>{tr.style.display=tr.innerText.toLowerCase().includes(q)?"":"none";});}
@@ -266,8 +293,9 @@ function switchTab(t){
       let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has(k))stop=startSmartLoader(box,"Fetching Semester-End Results...");
       try{
         const d=await getCachedOrFetch(k,()=>apiCall("/api/endexam",{method:"POST",body:JSON.stringify({academicyear:ay,semester:sem})}),fresh);
+        if(!isCurrentTermSelection("eeAy","eeSem",ay,sem)){stop();if(fresh)endGlobalProgress();return;}
         stop();if(fresh)endGlobalProgress();box.dataset.loadedKey=k;
-        if(!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No courses declared for this term. ${escAttr(d.notices.join(" "))}</div>`;return;}
+        if(!Array.isArray(d.courses)||!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No courses declared for this term. ${escAttr(Array.isArray(d.notices)?d.notices.join(" "):"")}</div>`;return;}
         box.innerHTML=`<div class="stats-grid"><div class="m3-stat-card"><div class="stat-label">Term SGPA</div><div class="stat-val ok">${escAttr(d.sgpa)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Credits</div><div class="stat-val">${escAttr(d.total_credits)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Points</div><div class="stat-val">${escAttr(d.total_points)}</div></div></div><div class="m3-table-container"><table><thead><tr><th>#</th><th>Code</th><th>Course</th><th>Grade</th><th>Points</th><th>Credits</th><th>Status</th><th>Details</th></tr></thead><tbody>${d.courses.map(c=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course" style="font-weight:500;">${escAttr(c.course_name)}</td><td data-label="Grade"><span class="m3-badge ${c.grade==="F"?"fail":"pass"}">${escAttr(c.grade)}</span></td><td data-label="Points">${escAttr(c.grade_point)}</td><td data-label="Credits">${escAttr(c.credits)}</td><td data-label="Status">${escAttr(c.promotion)}</td><td data-label="Details">${c.view_href?`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.view_href)}','${escJs(c.course_code)}')">View</button>`:"—"}</td></tr>`).join("")}</tbody></table></div>`;
       }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadEndExam(false)");}
     }
@@ -278,9 +306,10 @@ function switchTab(t){
       let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has(k))stop=startSmartLoader(box,"Fetching Course Internal Marks...");
       try{
         const d=await getCachedOrFetch(k,()=>apiCall("/api/internals",{method:"POST",body:JSON.stringify({academicyear:ay,semester:sem})}),fresh);
+        if(!isCurrentTermSelection("intAy","intSem",ay,sem)){stop();if(fresh)endGlobalProgress();return;}
         stop();if(fresh)endGlobalProgress();internalsCalcGeneration++;box.dataset.loadedKey=k;latestInternalsData=d;
-        if(!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No internal marks found for this term. ${escAttr(d.notices.join(" "))}</div>`;return;}
-        box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>#</th><th>Code</th><th>Course Name</th><th>Evaluation Components</th><th>Weighted Final (Expected)</th></tr></thead><tbody>${d.courses.map((c,i)=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course Name" style="font-weight:500;">${escAttr(c.course_name)}</td><td data-label="Components"><div>${c.components.map(m=>`<button class="comp-chip" onclick="openBreakdown('${escJs(m.href)}','${escJs(c.course_code+" - "+m.name)}')">${escAttr(m.name)}</button>`).join("")}</div></td><td data-label="Weighted Final" id="int-total-${i}" style="min-width:170px;"><span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Queued (Subject #${i+1})...</span></td></tr>`).join("")}</tbody></table></div>`;
+        if(!Array.isArray(d.courses)||!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No internal marks found for this term. ${escAttr(Array.isArray(d.notices)?d.notices.join(" "):"")}</div>`;return;}
+        box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>#</th><th>Code</th><th>Course Name</th><th>Evaluation Components</th><th>Weighted Final (Expected)</th></tr></thead><tbody>${d.courses.map((c,i)=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course Name" style="font-weight:500;">${escAttr(c.course_name)}</td><td data-label="Components"><div>${(Array.isArray(c.components)?c.components:[]).map(m=>`<button class="comp-chip" onclick="openBreakdown('${escJs(m.href)}','${escJs(c.course_code+" - "+m.name)}')">${escAttr(m.name)}</button>`).join("")||"—"}</div></td><td data-label="Weighted Final" id="int-total-${i}" style="min-width:170px;"><span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Queued (Subject #${i+1})...</span></td></tr>`).join("")}</tbody></table></div>`;
         runSequentialInternalsCalculation(fresh);
       }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadInternals(false)");}
     }
@@ -374,8 +403,9 @@ function switchTab(t){
       let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has(k))stop=startSmartLoader(box,"Fetching Attendance Register...");
       try{
         const d=await getCachedOrFetch(k,()=>apiCall("/api/attendance",{method:"POST",body:JSON.stringify({academicyear:ay,semesterid:sem})}),fresh);
+        if(!isCurrentTermSelection("attAy","attSem",ay,sem)){stop();if(fresh)endGlobalProgress();return;}
         stop();if(fresh)endGlobalProgress();box.dataset.loadedKey=k;latestAttendanceData=d;
-        if(!d.rows.length){latestConsolidatedSubjects=[];latestAttendanceData=null;box.innerHTML=`<div class="m3-stat-card">No attendance records found for this term.</div>`;renderCalculators();return;}
+        if(!Array.isArray(d.rows)||!d.rows.length){latestConsolidatedSubjects=[];latestAttendanceData=null;box.innerHTML=`<div class="m3-stat-card">No attendance records found for this term.</div>`;renderCalculators();return;}
         const u=computeConsolidatedSubjects(d.rows);latestConsolidatedSubjects=u;
         if(!document.getElementById("condStatusPanel").classList.contains("hidden"))renderCondonationPanel(u);
         box.innerHTML=`<div class="stats-grid"><div class="m3-stat-card"><div class="stat-label">Overall Aggregate</div><div class="stat-val ok">${escAttr(d.overall_pct)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Conducted</div><div class="stat-val">${escAttr(d.total_conducted)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Attended</div><div class="stat-val ok">${escAttr(d.total_attended)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Absent</div><div class="stat-val bad">${escAttr(d.total_absent)}</div></div></div><div class="m3-table-container"><table><thead><tr><th>Code</th><th>Course</th><th>Components</th><th>Cond</th><th>Att</th><th>Abs</th><th>Aggregate</th><th>Condonation</th><th>Register</th></tr></thead><tbody>${u.map((x,idx)=>`<tr><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:700;">${escAttr(x.course_code)}</td><td data-label="Course" style="font-weight:500;">${escAttr(x.course_desc)}</td><td data-label="Components"><div>${x.components.map(c=>`<span class="m3-badge ${c.erpCompPct<75?"fail":c.erpCompPct<=85?"warn":"pass"}" style="margin:2px 4px 2px 0;">${c.ltps}: ${c.erpCompPct}% (${c.attended}/${c.conducted})</span>`).join("")}</div></td><td data-label="Conducted">${x.total_conducted}</td><td data-label="Attended" style="color:var(--md-status-ok);font-weight:700;">${x.total_attended}</td><td data-label="Absent" style="color:var(--md-status-error);font-weight:700;">${x.total_absent}</td><td data-label="Aggregate"><span class="m3-badge ${x.badgeClass}" style="font-size:13px;" title="Exact: ${x.exactDisplay}% (${x.weightedAtt}/${x.weightedCond})">${x.roundedPct}%</span> <span style="font-size:11.5px;color:var(--md-sys-color-on-surface-variant);">(${x.exactDisplay}%)</span></td><td data-label="Condonation"><span class="m3-badge ${x.badgeClass}">${escAttr(x.statusLabel)}</span></td><td data-label="Register"><div style="display:flex;flex-wrap:wrap;gap:4px;justify-content:flex-end;"><button class="m3-btn m3-btn-outlined m3-btn-sm" onclick="openAttendanceCalcModal(${idx})">Calc</button>${x.components.filter(c=>c.reg_href).map(c=>`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.reg_href)}','${escJs(x.course_code+" ("+c.ltps+")")}')">${c.ltps} Reg</button>`).join("")}</div></td></tr>`).join("")}</tbody></table></div>`;
@@ -390,18 +420,35 @@ function switchTab(t){
       try{
         await ensureFacultyCacheLoaded();
         const d=await getCachedOrFetch(k,()=>apiCall(`/api/timetable?academicyear=${ay}&semesterid=${sem}`),fresh);
+        if(!isCurrentTermSelection("ttAy","ttSem",ay,sem)){stop();if(fresh)endGlobalProgress();return;}
         stop();if(fresh)endGlobalProgress();box.dataset.loadedKey=k;latestTimetableData=d;
-        if(!d.days.length||d.total_classes===0){box.innerHTML=`<div class="m3-stat-card">No timetable found for this term.</div>`;return;}
-        const headCols=d.periods.map(p=>{
+        const days=Array.isArray(d.days)?d.days:[];
+        const suppliedPeriods=Array.isArray(d.periods)?d.periods:[];
+        const slotCount=days.reduce((largest,day)=>Math.max(largest,Array.isArray(day?.slots)?day.slots.length:0),0);
+        const periods=suppliedPeriods.length?suppliedPeriods:Array.from({length:slotCount},(_,index)=>index+1);
+        const hasClasses=days.some(day=>Array.isArray(day?.slots)&&day.slots.some(slot=>slot&&!slot.empty&&slot.code));
+        if(!days.length||!hasClasses){box.innerHTML=`<div class="m3-stat-card">No timetable found for this term.</div>`;return;}
+        const headCols=periods.map(p=>{
           const tm=PERIOD_TIMINGS[Number(p)];
           return `<th>P${escAttr(p)}${tm?`<span class="tt-period-time">${tm.start}–${tm.end}</span>`:""}</th>`;
         }).join("");
-        box.innerHTML=`<div class="m3-table-container keep-grid"><table><thead><tr><th>Day</th>${headCols}</tr></thead><tbody>${d.days.map(y=>`<tr><td style="font-weight:700;color:var(--md-sys-color-primary);white-space:nowrap;">${escAttr(y.day)}</td>${y.slots.map(t=>{
-          if(t.empty)return `<td style="color:var(--md-sys-color-outline);">—</td>`;
-          const fac=getFacultyForSlot(t.code,t.ltps);
-          const cname=getCourseNameForCode(t.code);
-          return `<td><div class="slot-card slot-${escAttr(t.ltps)}"><div class="mono" style="font-weight:700;font-size:12.5px;color:var(--md-sys-color-on-surface);">${escAttr(t.code)} [${escAttr(t.ltps)}]</div>${cname?`<div class="tt-course-name">${escAttr(cname)}</div>`:""}<div style="font-size:11.5px;color:var(--md-sys-color-on-surface-variant);">${escAttr(t.section)} • ${escAttr(t.room)}</div>${fac?`<div class="tt-faculty">${escAttr(fac)}</div>`:""}</div></td>`;
-        }).join("")}</tr>`).join("")}</tbody></table></div>`;
+        const dayPrefixes=["sun","mon","tue","wed","thu","fri","sat"];
+        const desktopRows=days.map(day=>`<tr><th scope="row" class="tt-day-label">${escAttr(day.day||"Day")}</th>${periods.map((period,index)=>{
+          const slot=Array.isArray(day.slots)?day.slots[index]:null;
+          if(!slot||slot.empty||!slot.code)return `<td class="tt-empty-cell"><span>—</span></td>`;
+          const faculty=getFacultyForSlot(slot.code,slot.ltps),courseName=getCourseNameForCode(slot.code);
+          const slotType=String(slot.ltps||"").replace(/[^a-z]/gi,"")||"L";
+          return `<td><div class="slot-card slot-${escAttr(slotType)}"><strong class="tt-slot-code mono">${escAttr(slot.code)}${slot.ltps?` [${escAttr(slot.ltps)}]`:""}</strong>${courseName?`<div class="tt-course-name">${escAttr(courseName)}</div>`:""}<div class="tt-slot-meta">${slot.section?`<span>${escAttr(slot.section)}</span>`:""}${slot.room?`<span class="tt-room">${escAttr(slot.room)}</span>`:""}</div>${faculty?`<div class="tt-faculty">${escAttr(faculty)}</div>`:""}</div></td>`;
+        }).join("")}</tr>`).join("");
+        const mobileDays=days.map(day=>{
+          const dayName=String(day.day||"Day"),dayIndex=dayPrefixes.findIndex(prefix=>dayName.trim().toLowerCase().startsWith(prefix));
+          const blocks=dayIndex>=0?getDayBlocks(d,dayIndex):[];
+          return `<article class="tt-mobile-day"><header class="tt-mobile-day-header"><h3>${escAttr(dayName)}</h3><span>${blocks.length} ${blocks.length===1?"class":"classes"}</span></header>${blocks.length?`<div class="tt-mobile-class-list">${blocks.map(block=>{
+            const periodLabel=block.startPeriod===block.endPeriod?`P${block.startPeriod}`:`P${block.startPeriod}–P${block.endPeriod}`;
+            return `<div class="tt-mobile-class"><div class="tt-mobile-time"><strong>${fmt12(block.start)}</strong><span>${fmt12(block.end)}</span><small>${periodLabel}</small></div><div class="tt-mobile-class-main"><strong class="mono">${escAttr(block.code)}${block.ltps?` [${escAttr(block.ltps)}]`:""}</strong>${block.name?`<span class="tt-mobile-course-name">${escAttr(block.name)}</span>`:""}<div class="tt-mobile-meta">${block.room?`<span class="tt-mobile-room"><span class="material-symbols-rounded" aria-hidden="true">location_on</span>${escAttr(block.room)}</span>`:""}${block.section?`<span>Section ${escAttr(block.section)}</span>`:""}</div>${block.faculty?`<span class="tt-faculty">${escAttr(block.faculty)}</span>`:""}</div></div>`;
+          }).join("")}</div>`:`<div class="tt-mobile-empty">No classes</div>`}</article>`;
+        }).join("");
+        box.innerHTML=`<div class="tt-responsive-view"><div class="tt-grid-hint"><span class="material-symbols-rounded" aria-hidden="true">calendar_view_week</span><span>Compact week view · room and course details shown per class</span></div><div class="m3-table-container keep-grid"><table><thead><tr><th class="tt-day-label">Day</th>${headCols}</tr></thead><tbody>${desktopRows}</tbody></table></div><div class="tt-mobile-week">${mobileDays}</div></div>`;
       }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadTimetable(false)");}
     }
     async function loadSeating(fresh=false){
@@ -410,7 +457,7 @@ function switchTab(t){
       try{
         const d=await getCachedOrFetch("seating",()=>apiCall("/api/seating"),fresh);
         stop();if(fresh)endGlobalProgress();box.dataset.loadedKey="seating";
-        if(!d.items.length){box.innerHTML=`<div class="m3-stat-card">No seating allotment found. ${escAttr(d.notices.join(" "))}</div>`;return;}
+        if(!Array.isArray(d.items)||!d.items.length){box.innerHTML=`<div class="m3-stat-card">No seating allotment found. ${escAttr(Array.isArray(d.notices)?d.notices.join(" "):"")}</div>`;return;}
         box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>#</th><th>Date</th><th>Exam Type</th><th>Slot</th><th>Course</th><th>Room No</th><th>Ref ID</th></tr></thead><tbody>${d.items.map(i=>`<tr><td data-label="#">${escAttr(i.index)}</td><td data-label="Date">${escAttr(i.exam_date)}</td><td data-label="Exam Type">${escAttr(i.exam_type)}</td><td data-label="Slot">${escAttr(i.exam_slot)}</td><td data-label="Course" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(i.course_code)}</td><td data-label="Room No"><span class="m3-badge pass">${escAttr(i.room_no)}</span></td><td data-label="Ref ID">${escAttr(i.ref_id)}</td></tr>`).join("")}</tbody></table></div>`;
       }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadSeating(false)");}
     }
@@ -421,9 +468,9 @@ function switchTab(t){
       try{
         const d=await getCachedOrFetch("feedues",()=>apiCall("/api/feedues"),fresh);
         stop();if(fresh)endGlobalProgress();box.dataset.loadedKey="feedues";
-        let h="";if(Object.keys(d.consolidate_row).length)h+=`<div class="stats-grid">${Object.entries(d.consolidate_row).map(([k,v])=>`<div class="m3-stat-card"><div class="stat-label">${escAttr(k)}</div><div class="stat-val">${escAttr(v)}</div></div>`).join("")}</div>`;
-        for(const s of d.sections)h+=`<h3 style="color:var(--md-sys-color-on-surface);margin:16px 0 10px;font-size:15.5px;font-weight:700;">${escAttr(s.title)}</h3><div class="m3-table-container"><table><thead><tr>${s.headers.map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${s.rows.map(r=>`<tr>${s.headers.map(x=>`<td data-label="${escAttr(x)}">${escAttr(r.columns[x]||"")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
-        box.innerHTML=h||`<div class="m3-stat-card">No fee due records found. ${escAttr(d.notices.join(" "))}</div>`;
+        let h="";const consolidated=d.consolidate_row&&typeof d.consolidate_row==="object"?d.consolidate_row:{};if(Object.keys(consolidated).length)h+=`<div class="stats-grid">${Object.entries(consolidated).map(([k,v])=>`<div class="m3-stat-card"><div class="stat-label">${escAttr(k)}</div><div class="stat-val">${escAttr(v)}</div></div>`).join("")}</div>`;
+        for(const s of (Array.isArray(d.sections)?d.sections:[]))h+=`<h3 style="color:var(--md-sys-color-on-surface);margin:16px 0 10px;font-size:15.5px;font-weight:700;">${escAttr(s.title)}</h3><div class="m3-table-container"><table><thead><tr>${(Array.isArray(s.headers)?s.headers:[]).map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${(Array.isArray(s.rows)?s.rows:[]).map(r=>`<tr>${(Array.isArray(s.headers)?s.headers:[]).map(x=>`<td data-label="${escAttr(x)}">${escAttr(r.columns?.[x]||"")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+        box.innerHTML=h||`<div class="m3-stat-card">No fee due records found. ${escAttr(Array.isArray(d.notices)?d.notices.join(" "):"")}</div>`;
       }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadFeeDues(false)");}
     }
 async function loadFeeOrders(fresh=false){
@@ -432,22 +479,23 @@ async function loadFeeOrders(fresh=false){
   try{
     const d=await getCachedOrFetch("feeorders",()=>apiCall("/api/feeorders"),fresh);
     stop();if(fresh)endGlobalProgress();box.dataset.loadedKey="feeorders";
-    if(!d.orders.length){box.innerHTML=`<div class="m3-stat-card">No fee orders found.</div>`;return;}
+    const orders=Array.isArray(d.orders)?d.orders:[];
+    if(!orders.length){box.innerHTML=`<div class="m3-stat-card">No fee orders found.</div>`;return;}
 
     const parseAmt=v=>parseFloat(String(v||"").replace(/[^0-9.-]/g,""))||0;
     const fmtAmt=n=>Number(n||0).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2});
 
-    const successful=d.orders.filter(o=>String(o.status||"").toLowerCase().includes("success"));
-    const otherCount=d.orders.length-successful.length;
+    const successful=orders.filter(o=>String(o.status||"").toLowerCase().includes("success"));
+    const otherCount=orders.length-successful.length;
 
     const currencyTotals=new Map();
     const byType=new Map();
     for(const o of successful){
-      const cur=(o.currency||"INR").trim().toUpperCase();
+      const cur=String(o.currency||"INR").trim().toUpperCase();
       const amt=parseAmt(o.amount);
       currencyTotals.set(cur,(currencyTotals.get(cur)||0)+amt);
 
-      const type=(o.fee_type||"Other").trim();
+      const type=String(o.fee_type||"Other").trim();
       const tKey=`${cur}|||${type}`;
       if(!byType.has(tKey))byType.set(tKey,{cur,type,count:0,total:0});
       const b=byType.get(tKey);
@@ -474,7 +522,7 @@ async function loadFeeOrders(fresh=false){
       </div>
       <div class="m3-stat-card">
         <div class="stat-label">Total Orders</div>
-        <div class="stat-val">${d.orders.length}</div>
+        <div class="stat-val">${orders.length}</div>
       </div>
     </div>`;
 
@@ -491,7 +539,7 @@ async function loadFeeOrders(fresh=false){
       </div>`;
     }
 
-    box.innerHTML=summaryHtml+`<div class="m3-table-container"><table><thead><tr><th>Order No</th><th>AY / Sem</th><th>Fee Type</th><th>Description</th><th>Amount</th><th>Date</th><th>Status</th></tr></thead><tbody>${d.orders.map(o=>`<tr><td data-label="Order No" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(o.order_no)}</td><td data-label="AY / Sem">${escAttr(o.academic_year)} (${escAttr(o.semester)})</td><td data-label="Fee Type">${escAttr(o.fee_type)}</td><td data-label="Description">${escAttr(o.fee_desc)}</td><td data-label="Amount"><strong>${escAttr(o.currency)} ${escAttr(o.amount)}</strong></td><td data-label="Date">${escAttr(o.date)}</td><td data-label="Status"><span class="m3-badge ${o.status.toLowerCase().includes("success")?"pass":"warn"}">${escAttr(o.status)}</span></td></tr>`).join("")}</tbody></table></div>`;
+    box.innerHTML=summaryHtml+`<div class="m3-table-container"><table><thead><tr><th>Order No</th><th>AY / Sem</th><th>Fee Type</th><th>Description</th><th>Amount</th><th>Date</th><th>Status</th></tr></thead><tbody>${orders.map(o=>`<tr><td data-label="Order No" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(o.order_no)}</td><td data-label="AY / Sem">${escAttr(o.academic_year)} (${escAttr(o.semester)})</td><td data-label="Fee Type">${escAttr(o.fee_type)}</td><td data-label="Description">${escAttr(o.fee_desc)}</td><td data-label="Amount"><strong>${escAttr(o.currency)} ${escAttr(o.amount)}</strong></td><td data-label="Date">${escAttr(o.date)}</td><td data-label="Status"><span class="m3-badge ${String(o.status||"").toLowerCase().includes("success")?"pass":"warn"}">${escAttr(o.status)}</span></td></tr>`).join("")}</tbody></table></div>`;
   }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadFeeOrders(false)");}
 }
 async function loadProfile(fresh=false){
@@ -505,20 +553,21 @@ async function loadProfile(fresh=false){
     stop();if(fresh)endGlobalProgress();
     box.dataset.loadedKey="profile";
 
-    const initials=(d.name||"KL").split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join("")||"KL";
+    const profileName=String(d.name||""),tabs=Array.isArray(d.tabs)?d.tabs:[],details=Array.isArray(d.details)?d.details:[];
+    const initials=(profileName||"KL").split(/\s+/).filter(Boolean).slice(0,2).map(w=>w[0].toUpperCase()).join("")||"KL";
     if(d.name)document.getElementById("studentHeader").textContent=d.name;
 if(d.university_id)document.getElementById("studentSub").innerHTML=`${escAttr(d.university_id)} • <strong>Made by Bhargav</strong>`;
 document.getElementById("studentAvatar").textContent=initials;
-    const coursesTab=(d.tabs||[]).find(t=>t.label.trim().toLowerCase()==="courses");
+    const coursesTab=tabs.find(t=>String(t?.label||"").trim().toLowerCase()==="courses");
     let h="";
     if(d.name||d.university_id){
       h+=`<div class="m3-top-app-bar" style="margin-bottom:16px;"><div class="student-identity"><div class="student-avatar">${escAttr(initials)}</div><div><div class="student-name">${escAttr(d.name||"Student Profile")}</div><div class="student-meta mono">University ID: ${escAttr(d.university_id||"—")}</div></div></div></div>`;
     }
-    if(d.details&&d.details.length){
-      h+=d.details.map(r=>`<div class="kv-row"><span style="color:var(--md-sys-color-on-surface-variant);">${escAttr(r.label)}</span><strong style="text-align:right;max-width:65%;word-break:break-word;">${escAttr(r.value)}</strong></div>`).join("");
+    if(details.length){
+      h+=details.map(r=>`<div class="kv-row"><span style="color:var(--md-sys-color-on-surface-variant);">${escAttr(r.label)}</span><strong style="text-align:right;max-width:65%;word-break:break-word;">${escAttr(r.value)}</strong></div>`).join("");
     }
-    if(d.tabs&&d.tabs.length){
-      h+=`<h3 style="color:var(--md-sys-color-on-surface);margin:18px 0 10px;font-size:15px;font-weight:700;">More Profile Sections</h3><div style="display:flex;flex-wrap:wrap;gap:8px;">${d.tabs.map(t=>`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(t.href)}','${escJs(t.label)}')">${escAttr(t.label)}</button>`).join("")}</div>`;
+    if(tabs.length){
+      h+=`<h3 style="color:var(--md-sys-color-on-surface);margin:18px 0 10px;font-size:15px;font-weight:700;">More Profile Sections</h3><div style="display:flex;flex-wrap:wrap;gap:8px;">${tabs.map(t=>`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(t.href)}','${escJs(t.label)}')">${escAttr(t.label)}</button>`).join("")}</div>`;
     }
     if(coursesTab){
       h+=`<h3 style="color:var(--md-sys-color-on-surface);margin:20px 0 10px;font-size:15px;font-weight:700;">Registered Courses Summary</h3><div id="profileCoursesSummary"></div>`;
@@ -554,8 +603,9 @@ document.getElementById("studentAvatar").textContent=initials;
       let stop=()=>{};if(fresh)beginGlobalProgress();else if(!prefetchCache.has(k))stop=startSmartLoader(box,"Fetching Course Handouts...");
       try{
         const d=await getCachedOrFetch(k,()=>apiCall("/api/handouts",{method:"POST",body:JSON.stringify({academicyear:ay,semester:sem})}),fresh);
+        if(!isCurrentTermSelection("hoAy","hoSem",ay,sem)){stop();if(fresh)endGlobalProgress();return;}
         stop();if(fresh)endGlobalProgress();box.dataset.loadedKey=k;
-        if(!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No course handouts found. ${escAttr(d.notices.join(" "))}</div>`;return;}
+        if(!Array.isArray(d.courses)||!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No course handouts found. ${escAttr(Array.isArray(d.notices)?d.notices.join(" "):"")}</div>`;return;}
         box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>#</th><th>Code</th><th>Course Name</th><th>Year / Sem</th><th>Department</th><th>Handout</th></tr></thead><tbody>${d.courses.map(c=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course Name" style="font-weight:500;">${escAttr(c.course_desc)}</td><td data-label="Year / Sem">${escAttr(c.offering_year)} (${escAttr(c.semester)})</td><td data-label="Department">${escAttr(c.offered_by)}</td><td data-label="Handout">${c.view_href?`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.view_href)}','${escJs(c.course_code)}')">View Handout</button>`:"—"}</td></tr>`).join("")}</tbody></table></div>`;
       }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadHandouts(false)");}
     }
@@ -705,9 +755,9 @@ function buildCoursesSummaryHtml(headers, rows) {
           h+=`<div class="handout-actions"><button type="button" class="m3-btn m3-btn-tonal m3-btn-sm" onclick="copyFullSyllabus()"><span class="material-symbols-rounded" style="font-size:16px;">content_copy</span>1. Copy Full Syllabus</button><button type="button" class="m3-btn m3-btn-tonal m3-btn-sm" onclick="toggleCoSelector()"><span class="material-symbols-rounded" style="font-size:16px;">checklist</span>2. Copy Lecture Delivery Plan</button><div id="coPickerBox" class="co-picker hidden"><div class="co-chips-row"><span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);font-weight:600;">Select COs:</span>${cos.length?cos.map(x=>`<button type="button" class="co-btn" data-co="${escAttr(x)}" onclick="toggleCoSelection('${escJs(x)}')">${escAttr(x)}</button>`).join(""):`<span style="font-size:12px;color:var(--md-status-warn);">No CO rows found</span>`}${cos.length?`<button type="button" class="m3-btn m3-btn-outlined m3-btn-sm" onclick='selectAllCos(${JSON.stringify(cos)})'>Toggle All</button>`:""}<button type="button" class="m3-btn m3-btn-filled m3-btn-sm" id="copySelectedCosBtn" disabled onclick="copySelectedCoTopics()">Copy Selected Topics (0)</button></div><div class="topic-preview-box" id="selectedTopicsPreview"><span style="color:var(--md-sys-color-on-surface-variant);">Select one or more COs above (e.g. CO1, CO2) to preview and copy their topics.</span></div></div></div>`;
         }
         if(d.rows&&d.rows.length)h+=d.rows.filter(r=>r.label!=="University ID"&&r.label!=="Sname").map(r=>`<div class="kv-row"><span style="color:var(--md-sys-color-on-surface-variant);">${escAttr(r.label)}</span><strong style="text-align:right;max-width:65%;">${escAttr(r.value)}</strong></div>`).join("");
-        if(d.table_rows&&d.table_rows.length&&Array.isArray(d.headers)){h+=buildCoursesSummaryHtml(d.headers,d.table_rows);}
-        if(d.table_rows&&d.table_rows.length)h+=`<h4 style="color:var(--md-sys-color-primary);margin:16px 0 8px;font-size:14.5px;">${d.mode==="handout"?"Course Outcomes (CO)":"Details"}</h4><div class="m3-table-container"><table><thead><tr>${d.headers.map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${d.table_rows.map(r=>`<tr>${r.map((x,i)=>`<td data-label="${escAttr(d.headers[i]||"")}">${escAttr(x)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
-        if(d.delivery_rows&&d.delivery_rows.length)h+=`<h4 style="color:var(--md-sys-color-primary);margin:16px 0 8px;font-size:14.5px;">Lecture Delivery Plan</h4><div class="m3-table-container"><table><thead><tr>${d.delivery_headers.map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${d.delivery_rows.map(r=>`<tr>${r.map((x,i)=>`<td data-label="${escAttr(d.delivery_headers[i]||"")}">${escAttr(x)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+        if(Array.isArray(d.table_rows)&&d.table_rows.length&&Array.isArray(d.headers)){h+=buildCoursesSummaryHtml(d.headers,d.table_rows);}
+        if(Array.isArray(d.table_rows)&&d.table_rows.length&&Array.isArray(d.headers))h+=`<h4 style="color:var(--md-sys-color-primary);margin:16px 0 8px;font-size:14.5px;">${d.mode==="handout"?"Course Outcomes (CO)":"Details"}</h4><div class="m3-table-container"><table><thead><tr>${d.headers.map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${d.table_rows.map(r=>`<tr>${r.map((x,i)=>`<td data-label="${escAttr(d.headers[i]||"")}">${escAttr(x)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+        if(Array.isArray(d.delivery_rows)&&d.delivery_rows.length&&Array.isArray(d.delivery_headers))h+=`<h4 style="color:var(--md-sys-color-primary);margin:16px 0 8px;font-size:14.5px;">Lecture Delivery Plan</h4><div class="m3-table-container"><table><thead><tr>${d.delivery_headers.map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${d.delivery_rows.map(r=>`<tr>${r.map((x,i)=>`<td data-label="${escAttr(d.delivery_headers[i]||"")}">${escAttr(x)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
         b.innerHTML=h||`<p style="color:var(--md-sys-color-on-surface-variant);">No details found.</p>`;
       }catch(e){stop();renderErrorCard(b,e,`openBreakdown('${escJs(path)}','${escJs(title)}')`);}
     }
@@ -1056,6 +1106,7 @@ const PERIOD_TIMINGS = {
 };
 let dashTimerInterval = null;
 let latestTimetableData = null;
+let dashboardSelectedDay = null;
 
 function toMin(hhmm) {
   const [h, m] = hhmm.split(":").map(Number);
@@ -1116,9 +1167,9 @@ function saveFacultyFromCoursesTable(headers, rows) {
     if (desc && !map[`DESC|${code}`]) map[`DESC|${code}`] = desc;
   }
 
-  localStorage.setItem(FACULTY_STORAGE_KEY, JSON.stringify(map));
+  storageSet(FACULTY_STORAGE_KEY, JSON.stringify(map));
   if (bestTerm) {
-    localStorage.setItem(LATEST_TERM_STORAGE_KEY, JSON.stringify(bestTerm));
+    storageSet(LATEST_TERM_STORAGE_KEY, JSON.stringify(bestTerm));
   }
 }
 function getFacultyForSlot(code, ltps) {
@@ -1149,18 +1200,20 @@ async function ensureFacultyCacheLoaded(forceCourses = false) {
   }
 }
 
-function getTodayBlocks(ttData) {
+function getDayBlocks(ttData, dayIndex) {
   if (!ttData || !Array.isArray(ttData.days)) return [];
   const dayNames = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
-  const todayShort = dayNames[new Date().getDay()];
-  const dayObj = ttData.days.find(d => d.day.toLowerCase().startsWith(todayShort));
-  if (!dayObj) return [];
+  const wantedDay = dayNames[dayIndex];
+  if (!wantedDay) return [];
+  const dayObj = ttData.days.find(d => String(d?.day || "").trim().toLowerCase().startsWith(wantedDay));
+  if (!dayObj || !Array.isArray(dayObj.slots)) return [];
+  const periods = Array.isArray(ttData.periods) ? ttData.periods : [];
 
   const blocks = [];
   for (let i = 0; i < dayObj.slots.length; i++) {
     const slot = dayObj.slots[i];
-    if (!slot || slot.empty) continue;
-    const pNum = Number(ttData.periods[i]) || (i + 1);
+    if (!slot || slot.empty || !slot.code) continue;
+    const pNum = Number(periods[i]) || (i + 1);
     const t = PERIOD_TIMINGS[pNum];
     if (!t) continue;
     const last = blocks[blocks.length - 1];
@@ -1205,60 +1258,179 @@ function pickMeme(state, b, minsLeft) {
   return "Zero classes left today! Freedom unlocked 🎉";
 }
 
+function renderDashboardRoom(block) {
+  const room = String(block.room || "—");
+  const section = String(block.section || "");
+  return `<div class="dash-location-card">
+    <div class="dash-location-kicker"><span class="material-symbols-rounded" aria-hidden="true">location_on</span>Classroom</div>
+    <strong class="dash-room-number">${escAttr(room)}</strong>
+    ${section ? `<span class="dash-room-section">Section ${escAttr(section)}</span>` : ""}
+  </div>`;
+}
+
+function renderDashboardClassDetails(block) {
+  return `<div class="dash-class-details">
+    ${renderDashboardRoom(block)}
+    <div class="dash-detail-stack">
+      <div class="dash-detail-card"><span class="dash-detail-label">Class time</span><strong>${fmt12(block.start)} – ${fmt12(block.end)}</strong></div>
+      ${block.faculty ? `<div class="dash-detail-card"><span class="dash-detail-label">Faculty</span><strong>${escAttr(block.faculty)}</strong></div>` : ""}
+    </div>
+  </div>`;
+}
+
+function renderDashboardWeekNav(ttData, todayIndex, selectedIndex) {
+  const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const shortDays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  return `<section class="dash-week-card" aria-label="Weekly schedule preview">
+    <div class="dash-week-heading"><div><span class="dash-detail-label">Plan ahead</span><h3>Week at a glance</h3></div><span>Choose a day to preview its classes</span></div>
+    <div class="dash-week-days">${days.map((name, index) => {
+      const count = getDayBlocks(ttData, index).length;
+      const selected = index === selectedIndex;
+      return `<button type="button" class="dash-week-day ${selected ? "is-selected" : ""} ${index === todayIndex ? "is-today" : ""}" onclick="selectDashboardDay(${index})" aria-pressed="${selected}" aria-label="${escAttr(name)}, ${count} ${count === 1 ? "class" : "classes"}" title="${escAttr(name)}${index === todayIndex ? " · Today" : ""}">
+        <span class="dash-week-day-name">${shortDays[index]}</span><strong>${count || "—"}</strong><small>${count ? (count === 1 ? "class" : "classes") : "off"}</small>
+      </button>`;
+    }).join("")}</div>
+  </section>`;
+}
+
+function dashboardIsActive() {
+  return !document.getElementById("tab-dashboard")?.classList.contains("hidden");
+}
+
+function startDashboardClock() {
+  clearInterval(dashTimerInterval);
+  dashTimerInterval = null;
+  const todayIndex = new Date().getDay();
+  const nowSec = new Date().getHours() * 3600 + new Date().getMinutes() * 60 + new Date().getSeconds();
+  const hasUpcomingOrLiveClass = getDayBlocks(latestTimetableData, todayIndex).some(block => toMin(block.end) * 60 > nowSec);
+  if (dashboardIsActive() && (dashboardSelectedDay === null || dashboardSelectedDay === todayIndex) && hasUpcomingOrLiveClass) {
+    dashTimerInterval = setInterval(() => {
+      renderDashboardSnapshot();
+      const current = new Date();
+      const currentSec = current.getHours() * 3600 + current.getMinutes() * 60 + current.getSeconds();
+      const remains = getDayBlocks(latestTimetableData, current.getDay()).some(block => toMin(block.end) * 60 > currentSec);
+      if (!remains || !dashboardIsActive()) {
+        clearInterval(dashTimerInterval);
+        dashTimerInterval = null;
+      }
+    }, 1000);
+  }
+}
+
+function selectDashboardDay(dayIndex) {
+  const nextDay = Number(dayIndex);
+  if (!Number.isInteger(nextDay) || nextDay < 0 || nextDay > 6) return;
+  dashboardSelectedDay = nextDay === new Date().getDay() ? null : nextDay;
+  renderDashboardSnapshot();
+  startDashboardClock();
+}
+
+function getDashboardSchedulePayload() {
+  if (!latestTimetableData) return null;
+  const dayIndex = dashboardSelectedDay === null ? new Date().getDay() : dashboardSelectedDay;
+  const dayNames = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const blocks = getDayBlocks(latestTimetableData, dayIndex);
+  if (!blocks.length) return null;
+  const lines = blocks.map((block, index) => {
+    const details = [block.section ? `Section ${block.section}` : "", block.faculty || ""].filter(Boolean).join(" · ");
+    return `${index + 1}. ${fmt12(block.start)}–${fmt12(block.end)}  ${block.code}${block.ltps ? ` [${block.ltps}]` : ""}  |  Room ${block.room || "—"}${details ? `  |  ${details}` : ""}`;
+  });
+  return { title: `${dayNames[dayIndex]} class schedule`, text: `${dayNames[dayIndex]} class schedule\n\n${lines.join("\n")}` };
+}
+
+async function copyDashboardSchedule() {
+  const payload = getDashboardSchedulePayload();
+  if (!payload) {
+    showToast("There are no classes to copy for this day.", true);
+    return;
+  }
+  try {
+    let copied = false;
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(payload.text);
+      copied = true;
+    } else {
+      const input = document.createElement("textarea");
+      input.value = payload.text;
+      input.setAttribute("readonly", "");
+      input.style.position = "fixed";
+      input.style.opacity = "0";
+      document.body.appendChild(input);
+      input.select();
+      copied = document.execCommand("copy");
+      input.remove();
+    }
+    showToast(copied ? "Schedule copied to clipboard." : "Could not copy the schedule. Try again.", !copied);
+  } catch {
+    showToast("Clipboard access is unavailable in this browser.", true);
+  }
+}
+
+async function shareDashboardSchedule() {
+  const payload = getDashboardSchedulePayload();
+  if (!payload) {
+    showToast("There are no classes to share for this day.", true);
+    return;
+  }
+  if (navigator.share) {
+    try {
+      await navigator.share(payload);
+      return;
+    } catch (error) {
+      if (error?.name === "AbortError") return;
+    }
+  }
+  await copyDashboardSchedule();
+}
+
 function renderDashboardSnapshot() {
   const box = document.getElementById("dashContent");
   if (!box || !latestTimetableData) return;
 
   const now = new Date();
   const nowSec = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
-  const dayIdx = now.getDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
+  const todayIdx = now.getDay();
+  const dayIdx = dashboardSelectedDay === null ? todayIdx : dashboardSelectedDay;
+  const isToday = dayIdx === todayIdx;
   const dayNamesFull = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-  const dayShort = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][dayIdx];
-  const todayName = dayNamesFull[dayIdx];
-  const dayLabel = now.toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "short" });
+  const dayName = dayNamesFull[dayIdx];
+  const dayLabel = isToday
+    ? now.toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "short" })
+    : `${dayName} schedule preview`;
   const lt = getLatestTerm();
   const termBadge = lt ? `<span class="m3-badge warn" style="margin-left:6px;">${escAttr(lt.ay)} • ${escAttr(lt.sem)}</span>` : "";
-
-  // 1. Sunday check
-  if (dayIdx === 0) {
-    box.innerHTML = `<div class="dash-hero done">
-      <div class="dash-status-row">
-        <span class="dash-live-pill done">Sunday Holiday</span>
-        <span class="dash-meta">${escAttr(dayLabel)} ${termBadge}</span>
-      </div>
-      <div class="dash-course-title">It's Sunday! No classes today</div>
-      <div class="dash-meme">Rest up, catch up on sleep, or ship a side project 😎</div>
-    </div>`;
-    return;
-  }
-
-  // 2. Check if this weekday exists in the fetched timetable (branch off if missing)
-  const dayObj = (latestTimetableData.days || []).find(d => d.day.toLowerCase().startsWith(dayShort));
-  const blocks = getTodayBlocks(latestTimetableData);
-
-  if (!dayObj || !blocks.length) {
-    box.innerHTML = `<div class="dash-hero done">
-      <div class="dash-status-row">
-        <span class="dash-live-pill done">Branch Off</span>
-        <span class="dash-meta">${escAttr(dayLabel)} ${termBadge}</span>
-      </div>
-      <div class="dash-course-title">No classes today — you have Branch Off!</div>
-      <div class="dash-meme">Your ${escAttr(todayName)} isn't on the timetable. Enjoy the extra day off 🎉</div>
-    </div>`;
-    return;
-  }
-
-  let ongoing = null, next = null;
-  for (const b of blocks) {
-    const s = toMin(b.start) * 60;
-    const e = toMin(b.end) * 60;
-    if (nowSec >= s && nowSec < e) { ongoing = { ...b, startSec: s, endSec: e }; break; }
-    if (nowSec < s && !next) { next = { ...b, startSec: s, endSec: e }; }
-  }
+  const blocks = getDayBlocks(latestTimetableData, dayIdx);
 
   let heroHtml = "";
-  if (ongoing) {
+  if (!blocks.length) {
+    const isSunday = dayIdx === 0;
+    heroHtml = `<div class="dash-hero done">
+      <div class="dash-status-row">
+        <span class="dash-live-pill done">${isSunday ? "Sunday Holiday" : isToday ? "Branch Off" : "No classes planned"}</span>
+        <span class="dash-meta">${escAttr(dayLabel)} ${termBadge}</span>
+      </div>
+      <div class="dash-course-title">${isToday && !isSunday ? "No classes today — you have Branch Off!" : `No classes scheduled for ${escAttr(dayName)}.`}</div>
+      <div class="dash-meme">${isToday ? "Enjoy the break. Pick another day above to check what is coming up." : "Pick another weekday above to preview its classes."}</div>
+    </div>`;
+  } else if (!isToday) {
+    const first = blocks[0];
+    heroHtml = `<div class="dash-hero upcoming">
+      <div class="dash-status-row"><span class="dash-live-pill upcoming">Week preview · ${blocks.length} ${blocks.length === 1 ? "class" : "classes"}</span><span class="dash-meta">${escAttr(dayLabel)} ${termBadge}</span></div>
+      <div class="dash-course-title">First class · ${escAttr(first.code)} [${escAttr(first.ltps)}] ${first.name ? `— ${escAttr(first.name)}` : ""}</div>
+      ${renderDashboardClassDetails(first)}
+      <div class="dash-meme">Your first class starts at ${fmt12(first.start)}. The full day is listed below.</div>
+    </div>`;
+  } else {
+    let ongoing = null, next = null;
+    for (const b of blocks) {
+      const s = toMin(b.start) * 60;
+      const e = toMin(b.end) * 60;
+      if (nowSec >= s && nowSec < e) { ongoing = { ...b, startSec: s, endSec: e }; break; }
+      if (nowSec < s && !next) { next = { ...b, startSec: s, endSec: e }; }
+    }
+    if (ongoing) {
     const leftSec = ongoing.endSec - nowSec;
+    const progressPct = Math.min(100, Math.max(0, ((nowSec - ongoing.startSec) / Math.max(1, ongoing.endSec - ongoing.startSec)) * 100));
     const pLabel = ongoing.startPeriod === ongoing.endPeriod ? `P${ongoing.startPeriod}` : `P${ongoing.startPeriod}–P${ongoing.endPeriod}`;
     heroHtml = `<div class="dash-hero live">
       <div class="dash-status-row">
@@ -1266,16 +1438,12 @@ function renderDashboardSnapshot() {
         <span class="dash-meta">${escAttr(dayLabel)} • ${fmt12(ongoing.start)} – ${fmt12(ongoing.end)}</span>
       </div>
       <div class="dash-course-title">${escAttr(ongoing.code)} [${escAttr(ongoing.ltps)}] ${ongoing.name ? `— ${escAttr(ongoing.name)}` : ""}</div>
-      <div class="dash-meta">
-        <span class="m3-badge pass">Room ${escAttr(ongoing.room || "—")}</span>
-        <span class="m3-badge warn">Sec ${escAttr(ongoing.section || "—")}</span>
-        ${ongoing.faculty ? `<span>Faculty: <strong>${escAttr(ongoing.faculty)}</strong></span>` : ""}
-      </div>
+      ${renderDashboardClassDetails(ongoing)}
       <div class="dash-timer">${fmtCountdown(leftSec)} <span style="font-size:13px;font-weight:600;color:var(--md-sys-color-on-surface-variant);">left in class</span></div>
-      <div class="dash-progress"><div class="dash-progress-fill" style="width:${Math.min(100, Math.max(0, ((nowSec - ongoing.startSec) / Math.max(1, ongoing.endSec - ongoing.startSec)) * 100)).toFixed(1)}%"></div></div>
+      <div class="dash-progress" role="progressbar" aria-label="Class progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${progressPct.toFixed(0)}"><div class="dash-progress-fill" style="width:${progressPct.toFixed(1)}%"></div></div>
       <div class="dash-meme">${escAttr(pickMeme("live", ongoing, leftSec / 60))}</div>
     </div>`;
-  } else if (next) {
+    } else if (next) {
     const leftSec = next.startSec - nowSec;
     const pLabel = next.startPeriod === next.endPeriod ? `P${next.startPeriod}` : `P${next.startPeriod}–P${next.endPeriod}`;
     heroHtml = `<div class="dash-hero upcoming">
@@ -1284,52 +1452,57 @@ function renderDashboardSnapshot() {
         <span class="dash-meta">${escAttr(dayLabel)} • ${fmt12(next.start)} – ${fmt12(next.end)}</span>
       </div>
       <div class="dash-course-title">${escAttr(next.code)} [${escAttr(next.ltps)}] ${next.name ? `— ${escAttr(next.name)}` : ""}</div>
-      <div class="dash-meta">
-        <span class="m3-badge pass">Room ${escAttr(next.room || "—")}</span>
-        <span class="m3-badge warn">Sec ${escAttr(next.section || "—")}</span>
-        ${next.faculty ? `<span>Faculty: <strong>${escAttr(next.faculty)}</strong></span>` : ""}
-      </div>
+      ${renderDashboardClassDetails(next)}
       <div class="dash-timer">${fmtCountdown(leftSec)} <span style="font-size:13px;font-weight:600;color:var(--md-sys-color-on-surface-variant);">until class starts</span></div>
       <div class="dash-meme">${escAttr(pickMeme("upcoming", next, leftSec / 60))}</div>
     </div>`;
-  } else {
+    } else {
     heroHtml = `<div class="dash-hero done">
       <div class="dash-status-row"><span class="dash-live-pill done">All Done</span><span class="dash-meta">${escAttr(dayLabel)}</span></div>
       <div class="dash-course-title">Today's classes are over</div>
       <div class="dash-meme">${escAttr(pickMeme("done", null, 0))}</div>
     </div>`;
+    }
   }
+
+  const completed = isToday ? blocks.filter(block => toMin(block.end) * 60 <= nowSec).length : null;
+  const remaining = isToday ? blocks.length - completed : null;
+  const dayStatsHtml = `<div class="dash-day-stats">
+    <div><span class="dash-detail-label">Classes</span><strong>${blocks.length}</strong></div>
+    <div><span class="dash-detail-label">${isToday ? "Completed" : "First class"}</span><strong>${isToday ? completed : blocks.length ? fmt12(blocks[0].start) : "—"}</strong></div>
+    <div><span class="dash-detail-label">${isToday ? "Remaining" : "Last class"}</span><strong>${isToday ? remaining : blocks.length ? fmt12(blocks[blocks.length - 1].end) : "—"}</strong></div>
+  </div>`;
 
   const listHtml = blocks.map(b => {
     const s = toMin(b.start) * 60, e = toMin(b.end) * 60;
-    const isNow = nowSec >= s && nowSec < e;
-    const isPast = nowSec >= e;
+    const isNow = isToday && nowSec >= s && nowSec < e;
+    const isPast = isToday && nowSec >= e;
     const pLabel = b.startPeriod === b.endPeriod ? `P${b.startPeriod}` : `P${b.startPeriod}–P${b.endPeriod}`;
     return `<div class="dash-item ${isNow ? "is-ongoing" : isPast ? "is-past" : ""}">
-      <div>
+      <div class="dash-item-main">
         <div style="font-weight:700;font-size:14px;display:flex;align-items:center;gap:7px;">
           ${isNow ? `<span class="live-dot"></span>` : ""}
           <span class="mono" style="color:var(--md-sys-color-primary);">${escAttr(b.code)} [${escAttr(b.ltps)}]</span>
           <span class="m3-badge ${isNow ? "fail" : isPast ? "pass" : "warn"}">${pLabel}</span>
         </div>
-        <div style="font-size:12px;color:var(--md-sys-color-on-surface-variant);margin-top:2px;">
-          ${fmt12(b.start)} – ${fmt12(b.end)} • Room <strong>${escAttr(b.room || "—")}</strong> • ${escAttr(b.section || "")}
-          ${b.faculty ? ` • ${escAttr(b.faculty)}` : ""}
+        <div class="dash-item-meta">
+          <span><span class="material-symbols-rounded" aria-hidden="true">schedule</span>${fmt12(b.start)} – ${fmt12(b.end)}</span>
+          ${b.faculty ? `<span><span class="material-symbols-rounded" aria-hidden="true">person</span>${escAttr(b.faculty)}</span>` : ""}
         </div>
       </div>
-      <span class="m3-badge ${isNow ? "fail" : isPast ? "pass" : "cond"}">${isNow ? "Ongoing" : isPast ? "Done" : "Upcoming"}</span>
+      <div class="dash-item-room"><span class="dash-location-kicker">Room</span><strong class="dash-room-number">${escAttr(b.room || "—")}</strong></div>
+      <span class="m3-badge ${!isToday ? "neutral" : isNow ? "fail" : isPast ? "pass" : "cond"}">${!isToday ? "Scheduled" : isNow ? "Ongoing" : isPast ? "Done" : "Upcoming"}</span>
     </div>`;
   }).join("");
 
-  box.innerHTML = heroHtml + `<h3 style="font-size:15px;font-weight:700;margin:8px 0 10px;">
-    Today's Schedule (${escAttr(dayLabel)})
-    ${(() => { const lt = getLatestTerm(); return lt ? `<span class="m3-badge warn" style="margin-left:6px;">${escAttr(lt.ay)} • ${escAttr(lt.sem)}</span>` : ""; })()}
-  </h3><div class="dash-list">${listHtml}</div>`;
+  box.innerHTML = renderDashboardWeekNav(latestTimetableData, todayIdx, dayIdx) + heroHtml + dayStatsHtml + `<div class="dash-schedule-heading"><div><span class="dash-detail-label">Your day at a glance</span><h3>${isToday ? "Today's schedule" : `${escAttr(dayName)} schedule`}</h3></div><div class="dash-schedule-actions"><div class="dash-schedule-meta">${termBadge}</div><button type="button" class="m3-btn m3-btn-outlined m3-btn-sm" onclick="copyDashboardSchedule()"><span class="material-symbols-rounded">content_copy</span>Copy</button><button type="button" class="m3-btn m3-btn-tonal m3-btn-sm" onclick="shareDashboardSchedule()"><span class="material-symbols-rounded">share</span>Share</button></div></div>${blocks.length ? `<div class="dash-list">${listHtml}</div>` : `<div class="dash-empty-plan"><span class="material-symbols-rounded">event_available</span><strong>No classes scheduled</strong><span>Your open day is clear. Preview another weekday above.</span></div>`}`;
 }
 
 async function loadDashboard(fresh = false) {
   const box = document.getElementById("dashContent");
   if (!box) return;
+  clearInterval(dashTimerInterval);
+  dashTimerInterval = null;
   let stop = () => {};
   if (fresh) beginGlobalProgress();
   else stop = startSmartLoader(box, "Loading Today's Dashboard...");
@@ -1351,8 +1524,7 @@ async function loadDashboard(fresh = false) {
     if (fresh) endGlobalProgress();
     latestTimetableData = d;
     renderDashboardSnapshot();
-    clearInterval(dashTimerInterval);
-    dashTimerInterval = setInterval(renderDashboardSnapshot, 1000);
+    startDashboardClock();
   } catch (e) {
     stop();
     if (fresh) endGlobalProgress();
@@ -1374,7 +1546,7 @@ function applyTheme(theme) {
   if (label) label.textContent = next === "light" ? "Dark" : "Light";
 
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute("content", next === "light" ? "#f4f6f9" : "#07080a");
+  if (meta) meta.setAttribute("content", next === "light" ? "#f3f5fa" : "#090c12");
 }
 
 function toggleTheme() {
@@ -1382,7 +1554,155 @@ function toggleTheme() {
   applyTheme(cur === "light" ? "dark" : "light");
 }
 
-applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || "light");
+const commandPaletteItems = [
+  { label: "Dashboard", detail: "Live class status and today's schedule", icon: "dashboard", group: "Pages", tab: "dashboard" },
+  { label: "CGPA", detail: "Cumulative performance and semester grades", icon: "analytics", group: "Pages", tab: "cgpa" },
+  { label: "End exam results", detail: "Browse end exam results by term", icon: "workspace_premium", group: "Pages", tab: "endexam" },
+  { label: "Internal marks", detail: "View internal assessment components", icon: "assignment", group: "Pages", tab: "internals" },
+  { label: "Attendance", detail: "Attendance, condonation and calculators", icon: "event_available", group: "Pages", tab: "attendance" },
+  { label: "Timetable", detail: "Weekly classes, rooms and faculty", icon: "calendar_view_week", group: "Pages", tab: "timetable" },
+  { label: "Exam seating", detail: "Find your exam room and seat details", icon: "event_seat", group: "Pages", tab: "seating" },
+  { label: "Fee dues", detail: "Review fee structure and outstanding dues", icon: "account_balance_wallet", group: "Pages", tab: "feedues" },
+  { label: "Fee orders", detail: "View fee payment order history", icon: "receipt_long", group: "Pages", tab: "feeorders" },
+  { label: "Handouts", detail: "Browse course materials and downloads", icon: "menu_book", group: "Pages", tab: "handouts" },
+  { label: "Student profile", detail: "Your student information and details", icon: "person", group: "Pages", tab: "profile" },
+  { label: "Refresh current section", detail: "Fetch the latest data for this page", icon: "sync", group: "Actions", action: "refresh" },
+  { label: "Switch appearance", detail: "Toggle between light and dark mode", icon: "contrast", group: "Actions", action: "theme" },
+];
+let commandPaletteOpen = false;
+let commandActiveIndex = 0;
+let commandFilteredItems = commandPaletteItems;
+let commandReturnFocus = null;
+let commandLastQuery = "";
+
+function openCommandPalette() {
+  if (document.getElementById("appView")?.classList.contains("hidden")) return;
+  const scrim = document.getElementById("commandPalette");
+  const input = document.getElementById("commandSearch");
+  if (!scrim || !input) return;
+  commandReturnFocus = document.activeElement;
+  commandPaletteOpen = true;
+  scrim.classList.add("open");
+  scrim.setAttribute("aria-hidden", "false");
+  document.body.classList.add("command-open");
+  input.value = "";
+  commandActiveIndex = 0;
+  renderCommandResults();
+  requestAnimationFrame(() => input.focus());
+}
+
+function closeCommandPalette() {
+  const scrim = document.getElementById("commandPalette");
+  if (!scrim || !commandPaletteOpen) return;
+  commandPaletteOpen = false;
+  scrim.classList.remove("open");
+  scrim.setAttribute("aria-hidden", "true");
+  document.body.classList.remove("command-open");
+  if (commandReturnFocus && typeof commandReturnFocus.focus === "function") commandReturnFocus.focus();
+}
+
+function renderCommandResults() {
+  const input = document.getElementById("commandSearch");
+  const results = document.getElementById("commandResults");
+  if (!input || !results) return;
+  const query = input.value.trim().toLowerCase();
+  if (query !== commandLastQuery) {
+    commandLastQuery = query;
+    commandActiveIndex = 0;
+  }
+  commandFilteredItems = commandPaletteItems.filter(item =>
+    `${item.label} ${item.detail} ${item.group}`.toLowerCase().includes(query)
+  );
+  commandActiveIndex = Math.min(commandActiveIndex, Math.max(0, commandFilteredItems.length - 1));
+  if (!commandFilteredItems.length) {
+    results.innerHTML = `<div class="command-empty"><span class="material-symbols-rounded">search_off</span><strong>No matching pages</strong><span>Try a different search term.</span></div>`;
+    return;
+  }
+  results.innerHTML = commandFilteredItems.map((item, index) => `<button type="button" class="command-result ${index === commandActiveIndex ? "is-active" : ""}" role="option" aria-selected="${index === commandActiveIndex}" data-command-index="${index}" onclick="executeCommand(${index})" onmouseenter="setCommandActive(${index})">
+    <span class="command-result-icon material-symbols-rounded" aria-hidden="true">${escAttr(item.icon)}</span>
+    <span class="command-result-copy"><strong>${escAttr(item.label)}</strong><small>${escAttr(item.detail)}</small></span>
+    <span class="command-result-group">${escAttr(item.group)}</span>
+    ${index === commandActiveIndex ? `<span class="material-symbols-rounded command-result-enter" aria-hidden="true">keyboard_return</span>` : ""}
+  </button>`).join("");
+}
+
+function setCommandActive(index) {
+  commandActiveIndex = index;
+  document.querySelectorAll(".command-result").forEach((button, buttonIndex) => {
+    const active = buttonIndex === commandActiveIndex;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-selected", String(active));
+    let hint = button.querySelector(".command-result-enter");
+    if (active && !hint) {
+      hint = document.createElement("span");
+      hint.className = "material-symbols-rounded command-result-enter";
+      hint.setAttribute("aria-hidden", "true");
+      hint.textContent = "keyboard_return";
+      button.appendChild(hint);
+    } else if (!active && hint) {
+      hint.remove();
+    }
+  });
+}
+
+function handleCommandKeydown(event) {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    if (!commandFilteredItems.length) return;
+    const delta = event.key === "ArrowDown" ? 1 : -1;
+    commandActiveIndex = (commandActiveIndex + delta + commandFilteredItems.length) % commandFilteredItems.length;
+    renderCommandResults();
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    executeCommand(commandActiveIndex);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closeCommandPalette();
+  }
+}
+
+function executeCommand(index) {
+  const item = commandFilteredItems[index];
+  if (!item) return;
+  closeCommandPalette();
+  if (item.tab) {
+    switchTab(item.tab);
+    return;
+  }
+  if (item.action === "theme") {
+    toggleTheme();
+    return;
+  }
+  if (item.action === "refresh") {
+    const activeTab = document.querySelector(".m3-nav-chip.active")?.dataset.tab || "dashboard";
+    const refresh = {
+      dashboard: () => loadDashboard(true),
+      cgpa: () => loadCgpa(true),
+      endexam: () => loadEndExam(true),
+      internals: () => loadInternals(true),
+      attendance: () => loadAttendance(true),
+      timetable: () => loadTimetable(true),
+      seating: () => loadSeating(true),
+      feedues: () => loadFeeDues(true),
+      feeorders: () => loadFeeOrders(true),
+      handouts: () => loadHandouts(true),
+      profile: () => loadProfile(true),
+    }[activeTab];
+    if (refresh) refresh();
+  }
+}
+
+document.addEventListener("keydown", event => {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    if (commandPaletteOpen) closeCommandPalette();
+    else openCommandPalette();
+  } else if (event.key === "Escape" && commandPaletteOpen) {
+    closeCommandPalette();
+  }
+});
+
+applyTheme(storageGet(THEME_STORAGE_KEY, "light") || "light");
 
 populateSelects();
 if (getCookies()) { showApp(); switchTab("dashboard"); } else showLogin(false);
