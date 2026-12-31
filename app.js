@@ -482,10 +482,14 @@ async function loadFeeOrders(fresh=false){
     const orders=Array.isArray(d.orders)?d.orders:[];
     if(!orders.length){box.innerHTML=`<div class="m3-stat-card">No fee orders found.</div>`;return;}
 
-    const parseAmt=v=>parseFloat(String(v||"").replace(/[^0-9.-]/g,""))||0;
+    const parseAmt=v=>{
+      const m=String(v||"").replace(/,/g,"").match(/-?\d+(?:\.\d+)?/);
+      return m?parseFloat(m[0]):0;
+    };
     const fmtAmt=n=>Number(n||0).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2});
+    const isSuccess=o=>String(o.status||"").trim().toLowerCase()==="success";
 
-    const successful=orders.filter(o=>String(o.status||"").toLowerCase().includes("success"));
+    const successful=orders.filter(isSuccess);
     const otherCount=orders.length-successful.length;
 
     const currencyTotals=new Map();
@@ -509,7 +513,7 @@ async function loadFeeOrders(fresh=false){
 
     let summaryHtml=`<div class="stats-grid" style="margin-bottom:14px;">
       <div class="m3-stat-card">
-        <div class="stat-label">Total Fee Paid (Successful)</div>
+        <div class="stat-label">Total Fee Paid (Success Only)</div>
         <div class="stat-val ok" style="font-size:20px;">${escAttr(totalText)}</div>
       </div>
       <div class="m3-stat-card">
@@ -539,7 +543,7 @@ async function loadFeeOrders(fresh=false){
       </div>`;
     }
 
-    box.innerHTML=summaryHtml+`<div class="m3-table-container"><table><thead><tr><th>Order No</th><th>AY / Sem</th><th>Fee Type</th><th>Description</th><th>Amount</th><th>Date</th><th>Status</th></tr></thead><tbody>${orders.map(o=>`<tr><td data-label="Order No" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(o.order_no)}</td><td data-label="AY / Sem">${escAttr(o.academic_year)} (${escAttr(o.semester)})</td><td data-label="Fee Type">${escAttr(o.fee_type)}</td><td data-label="Description">${escAttr(o.fee_desc)}</td><td data-label="Amount"><strong>${escAttr(o.currency)} ${escAttr(o.amount)}</strong></td><td data-label="Date">${escAttr(o.date)}</td><td data-label="Status"><span class="m3-badge ${String(o.status||"").toLowerCase().includes("success")?"pass":"warn"}">${escAttr(o.status)}</span></td></tr>`).join("")}</tbody></table></div>`;
+    box.innerHTML=summaryHtml+`<div class="m3-table-container"><table><thead><tr><th>Order No</th><th>AY / Sem</th><th>Fee Type</th><th>Description</th><th>Amount</th><th>Date</th><th>Status</th></tr></thead><tbody>${successful.map(o=>`<tr><td data-label="Order No" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(o.order_no)}</td><td data-label="AY / Sem">${escAttr(o.academic_year)} (${escAttr(o.semester)})</td><td data-label="Fee Type">${escAttr(o.fee_type)}</td><td data-label="Description">${escAttr(o.fee_desc)}</td><td data-label="Amount"><strong>${escAttr(o.currency)} ${escAttr(o.amount)}</strong></td><td data-label="Date">${escAttr(o.date)}</td><td data-label="Status"><span class="m3-badge pass">${escAttr(o.status)}</span></td></tr>`).join("")}</tbody></table></div>`;
   }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadFeeOrders(false)");}
 }
 async function loadProfile(fresh=false){
