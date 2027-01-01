@@ -327,6 +327,7 @@
         }
         const shouldSubmit=captchaAutoSubmitPending;
         if(shouldSubmit)captchaAutoSubmitPending=false;
+        document.getElementById("captchaWrap")?.classList.add("captcha-auto-mode");
         setCaptchaAssistStatus(shouldSubmit?"Captcha read. Signing in now...":"Captcha read automatically. Select Sign In when ready.", "ready");
         if(shouldSubmit)void submitLoginCredentials();
       } catch (error) {
@@ -352,7 +353,7 @@
       captchaNotRequired=false;
       const captchaInput=document.getElementById("captchaInput"),captchaWrap=document.getElementById("captchaWrap");
       if(captchaInput)captchaInput.value="";
-      captchaWrap?.classList.add("captcha-auto-mode");
+      captchaWrap?.classList.remove("captcha-auto-mode");
       if(autoRelogin){
         captchaAutoSubmitPending=!!saved;
         const status=saved?"Session expired. Relogging in now...":"Session expired. Sign in manually to continue.";
@@ -379,7 +380,7 @@
           if(captchaInput)captchaInput.value="";
           captchaLastSource="";
           captchaSolveGeneration++;
-          captchaWrap.classList.add("captcha-auto-mode");
+          captchaWrap.classList.remove("captcha-auto-mode");
           if(!autoRelogin)setCaptchaAssistStatus("Reading captcha locally...","loading");
           captchaWrap.classList.remove("hidden");
           captchaImg.src=d.captchaDataUrl;
