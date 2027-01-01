@@ -6,7 +6,7 @@
     const MAX_FRESH_PER_MIN=5,FRESH_WINDOW_MS=60000,FRESH_STORAGE_KEY="kl_erp_fresh_timestamps";
     let loginMeta=null,currentHandoutData=null,selectedCos=new Set(),latestAttendanceData=null,latestConsolidatedSubjects=[],latestInternalsData=null,internalsCalcGeneration=0,activeGlobalRequests=0;
     const prefetchCache=new Map(),inflightRequests=new Map(),requestVersions=new Map();
-    let memoryFreshTimestamps=[],sessionGeneration=0,captchaAutoSubmitPending=false,loginSubmitInFlight=false,captchaNotRequired=false;
+    let memoryFreshTimestamps=[],sessionGeneration=0,captchaAutoSubmitPending=false,loginSubmitInFlight=false,captchaNotRequired=false,autoSubmitSuppressed=false;
 
     const apiUrl=p=>API_BASE+p;
     const storageGet=(key,fallback=null)=>{try{const value=localStorage.getItem(key);return value===null?fallback:value;}catch{return fallback;}};
@@ -130,7 +130,7 @@
       const username=document.getElementById("username")?.value.trim(),password=document.getElementById("password")?.value;
       if(username&&password)storageSet(SAVED_LOGIN_KEY,JSON.stringify({username,password}));
     }
-    function showLogin(keepErr=false,autoRelogin=false){sessionGeneration++;internalsCalcGeneration++;document.getElementById("appView").classList.add("hidden");document.getElementById("loginView").classList.remove("hidden");restoreSavedLogin();initLogin(false,keepErr,autoRelogin);}
+    function showLogin(keepErr=false,autoRelogin=false){sessionGeneration++;internalsCalcGeneration++;autoSubmitSuppressed=false;document.getElementById("appView").classList.add("hidden");document.getElementById("loginView").classList.remove("hidden");restoreSavedLogin();initLogin(false,keepErr,autoRelogin);}
     function showApp(){document.getElementById("loginView").classList.add("hidden");document.getElementById("appView").classList.remove("hidden");}
 
     const CAPTCHA_OCR_ROOT = "./2.0.2_0/";
@@ -325,10 +325,13 @@
           setCaptchaAssistStatus("Could not read this captcha. Please enter it manually.", "error");
           return;
         }
-        const shouldSubmit=captchaAutoSubmitPending;
+        const username=document.getElementById("username")?.value.trim(),password=document.getElementById("password")?.value;
+        const credentialsReady=!!(username&&password);
+        const shouldSubmit=credentialsReady&&(captchaAutoSubmitPending||!autoSubmitSuppressed);
         if(shouldSubmit)captchaAutoSubmitPending=false;
         document.getElementById("captchaWrap")?.classList.add("captcha-auto-mode");
-        setCaptchaAssistStatus(shouldSubmit?"Captcha read. Signing in now...":"Captcha read automatically. Select Sign In when ready.", "ready");
+        const readyMessage=shouldSubmit?"Captcha read. Signing in now...":!password?"Captcha read. Enter your password to sign in.":!username?"Captcha read. Enter your University ID to sign in.":"Captcha read automatically. Select Sign In when ready.";
+        setCaptchaAssistStatus(readyMessage, "ready");
         if(shouldSubmit)void submitLoginCredentials();
       } catch (error) {
         if (generation !== captchaSolveGeneration || source !== (image.currentSrc || image.src)) return;
@@ -430,7 +433,7 @@
         clearSessionState();
         if(d.cookies)setCookies(d.cookies);
         stop();showApp();switchTab("dashboard");
-      }catch(x){stop();err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(x.message))}</span></div>`;err.classList.remove("hidden");captchaInput.value="";captchaAutoSubmitPending=false;initLogin(false,true).then(()=>captchaWrap.classList.remove("captcha-auto-mode"));}
+      }catch(x){stop();err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(x.message))}</span></div>`;err.classList.remove("hidden");captchaInput.value="";captchaAutoSubmitPending=false;autoSubmitSuppressed=true;initLogin(false,true).then(()=>captchaWrap.classList.remove("captcha-auto-mode"));}
       finally{btn.disabled=false;txt.textContent="Sign In";loginSubmitInFlight=false;}
     }
 
@@ -439,12 +442,27 @@
       if(!saved){restoreSavedLogin();return;}
       document.getElementById("username").value=saved.username;
       document.getElementById("password").value=saved.password;
+      autoSubmitSuppressed=false;
       captchaAutoSubmitPending=true;
       const captchaInput=document.getElementById("captchaInput"),status=document.getElementById("captchaAssistStatus");
       if((captchaInput.value.trim()||captchaNotRequired)&&status?.dataset.state==="ready"){captchaAutoSubmitPending=false;void submitLoginCredentials();return;}
       setCaptchaAssistStatus("Using saved login. Reading captcha and signing in...","loading");
       if(!document.getElementById("captchaImg")?.src)initLogin(true,false);
     }
+
+    function maybeAutoSubmitReadyLogin(){
+      if(autoSubmitSuppressed||loginSubmitInFlight)return;
+      const username=document.getElementById("username")?.value.trim(),password=document.getElementById("password")?.value;
+      const captchaInput=document.getElementById("captchaInput"),status=document.getElementById("captchaAssistStatus");
+      if(!username||!password||status?.dataset.state!=="ready"||(!captchaNotRequired&&!captchaInput?.value.trim()))return;
+      captchaAutoSubmitPending=false;
+      void submitLoginCredentials();
+    }
+
+    ["username","password"].forEach(id=>document.getElementById(id)?.addEventListener("change",()=>{
+      autoSubmitSuppressed=false;
+      maybeAutoSubmitReadyLogin();
+    }));
 
     document.getElementById("loginForm").addEventListener("submit",event=>{
       event.preventDefault();
