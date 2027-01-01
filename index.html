@@ -68,6 +68,9 @@
           <label for="password">Password</label>
           <input class="m3-input" type="password" id="password" placeholder="Enter your ERP password" autocomplete="current-password" required />
         </div>
+        <button type="button" class="m3-btn m3-btn-tonal saved-login-btn hidden" id="savedLoginBtn" onclick="useSavedLogin()">
+          <span class="material-symbols-rounded">account_circle</span><span id="savedLoginBtnText">Use saved login</span>
+        </button>
         <div id="captchaWrap" class="m3-field hidden">
           <label for="captchaInput">Verification Captcha</label>
           <div class="captcha-row">

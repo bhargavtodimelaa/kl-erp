@@ -2,10 +2,11 @@
     const API_BASE="https://kl-erp.bhargavtodimela4.workers.dev";
     const AY_OPTIONS=[["32","2027-2028"],["29","2026-2027"],["19","2025-2026"],["16","2024-2025"],["15","2023-2024"],["14","2022-2023"],["13","2021-2022"],["10","2020-2021"]];
     const SEM_FULL=[["1","Odd Sem"],["2","Even Sem"],["3","Summer Term"],["4","Term3"]];
+    const SAVED_LOGIN_KEY="kl_erp_saved_login";
     const MAX_FRESH_PER_MIN=5,FRESH_WINDOW_MS=60000,FRESH_STORAGE_KEY="kl_erp_fresh_timestamps";
     let loginMeta=null,currentHandoutData=null,selectedCos=new Set(),latestAttendanceData=null,latestConsolidatedSubjects=[],latestInternalsData=null,internalsCalcGeneration=0,activeGlobalRequests=0;
     const prefetchCache=new Map(),inflightRequests=new Map(),requestVersions=new Map();
-    let memoryFreshTimestamps=[],sessionGeneration=0;
+    let memoryFreshTimestamps=[],sessionGeneration=0,captchaAutoSubmitPending=false,loginSubmitInFlight=false,captchaNotRequired=false;
 
     const apiUrl=p=>API_BASE+p;
     const storageGet=(key,fallback=null)=>{try{const value=localStorage.getItem(key);return value===null?fallback:value;}catch{return fallback;}};
@@ -82,7 +83,7 @@
           let d;try{d=await res.json();}catch{throw new Error(`Invalid response received from server (HTTP ${res.status}).`);}
           if(generation!==sessionGeneration){const e=new Error("The session changed while this request was running.");e.noRetry=true;e.staleSession=true;throw e;}
           const nc=res.headers.get("X-ERP-Cookies");if(nc)setCookies(nc);
-          if(d.needLogin||(res.status===401&&endpoint!=="/api/login")){showLogin();const ae=new Error("Session expired. Please sign in again.");ae.noRetry=true;throw ae;}
+          if(d.needLogin||(res.status===401&&endpoint!=="/api/login")){clearSessionState();showLogin(false,true);const ae=new Error("Session expired. Please sign in again.");ae.noRetry=true;throw ae;}
           if(!res.ok){const e=new Error(d.error||`Server returned status ${res.status}`);if(res.status>=400&&res.status<500&&res.status!==408&&res.status!==429)e.noRetry=true;throw e;}
           return d;
         }catch(e){lastErr=e;if(e.noRetry||attempt===maxRetries)throw e;}
@@ -117,7 +118,19 @@
       for(const i of["eeAy","intAy","attAy","ttAy","hoAy"])document.getElementById(i).innerHTML=AY_OPTIONS.map(([v,l])=>`<option value="${v}" ${v===d?"selected":""}>${l}</option>`).join("");
       for(const i of["eeSem","intSem","attSem","ttSem","hoSem"])document.getElementById(i).innerHTML=SEM_FULL.map(([v,l])=>`<option value="${v}" ${v==="1"?"selected":""}>${l}</option>`).join("");
     }
-    function showLogin(keepErr=false){sessionGeneration++;internalsCalcGeneration++;document.getElementById("appView").classList.add("hidden");document.getElementById("loginView").classList.remove("hidden");initLogin(false,keepErr);}
+    function getSavedLogin(){try{const saved=JSON.parse(storageGet(SAVED_LOGIN_KEY,"null"));return saved&&typeof saved.username==="string"&&typeof saved.password==="string"&&saved.username&&saved.password?saved:null;}catch{return null;}}
+    function restoreSavedLogin(){
+      const saved=getSavedLogin(),user=document.getElementById("username"),pass=document.getElementById("password"),button=document.getElementById("savedLoginBtn");
+      if(user&&saved)user.value=saved.username;
+      if(pass&&saved)pass.value=saved.password;
+      if(button)button.classList.toggle("hidden",!saved);
+      return saved;
+    }
+    function saveLoginCredentials(){
+      const username=document.getElementById("username")?.value.trim(),password=document.getElementById("password")?.value;
+      if(username&&password)storageSet(SAVED_LOGIN_KEY,JSON.stringify({username,password}));
+    }
+    function showLogin(keepErr=false,autoRelogin=false){sessionGeneration++;internalsCalcGeneration++;document.getElementById("appView").classList.add("hidden");document.getElementById("loginView").classList.remove("hidden");restoreSavedLogin();initLogin(false,keepErr,autoRelogin);}
     function showApp(){document.getElementById("loginView").classList.add("hidden");document.getElementById("appView").classList.remove("hidden");}
 
     const CAPTCHA_OCR_ROOT = "./2.0.2_0/";
@@ -273,7 +286,6 @@
     function fillCaptchaInput(value) {
       const input = document.getElementById("captchaInput");
       if (!input || !value) return false;
-      input.focus();
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
       if (setter) setter.call(input, value);
       else input.value = value;
@@ -294,7 +306,10 @@
             if ((image.currentSrc || image.src) === source) requestCaptchaAutoFill(image);
           }, { once: true });
           image.addEventListener("error", () => {
-            if ((image.currentSrc || image.src) === source) setCaptchaAssistStatus("Captcha image did not load. Please request another one.", "error");
+            if ((image.currentSrc || image.src) === source) {
+              document.getElementById("captchaWrap")?.classList.remove("captcha-auto-mode");
+              setCaptchaAssistStatus("Captcha image did not load. Please request another one.", "error");
+            }
           }, { once: true });
         }
         return;
@@ -306,13 +321,19 @@
         const text = (await recognizeKlerpCaptcha(image)).trim();
         if (generation !== captchaSolveGeneration || source !== (image.currentSrc || image.src)) return;
         if (!text || !fillCaptchaInput(text)) {
+          document.getElementById("captchaWrap")?.classList.remove("captcha-auto-mode");
           setCaptchaAssistStatus("Could not read this captcha. Please enter it manually.", "error");
           return;
         }
-        setCaptchaAssistStatus("Captcha filled. Check it before signing in.", "ready");
+        const shouldSubmit=captchaAutoSubmitPending;
+        if(shouldSubmit)captchaAutoSubmitPending=false;
+        setCaptchaAssistStatus(shouldSubmit?"Captcha read. Signing in now...":"Captcha read automatically. Select Sign In when ready.", "ready");
+        if(shouldSubmit)void submitLoginCredentials();
       } catch (error) {
         if (generation !== captchaSolveGeneration || source !== (image.currentSrc || image.src)) return;
         console.warn("Captcha auto-fill failed:", error);
+        captchaAutoSubmitPending=false;
+        document.getElementById("captchaWrap")?.classList.remove("captcha-auto-mode");
         setCaptchaAssistStatus("Auto-fill is unavailable. Please enter the captcha manually.", "error");
       }
     }
@@ -326,7 +347,17 @@
       observer.observe(image, { attributes: true, attributeFilter: ["src"] });
     }
 
-    async function initLogin(reset=false,keepErr=false){
+    async function initLogin(reset=false,keepErr=false,autoRelogin=false){
+      const saved=restoreSavedLogin();
+      captchaNotRequired=false;
+      const captchaInput=document.getElementById("captchaInput"),captchaWrap=document.getElementById("captchaWrap");
+      if(captchaInput)captchaInput.value="";
+      captchaWrap?.classList.add("captcha-auto-mode");
+      if(autoRelogin){
+        captchaAutoSubmitPending=!!saved;
+        const status=saved?"Session expired. Relogging in now...":"Session expired. Sign in manually to continue.";
+        setCaptchaAssistStatus(status,saved?"loading":"error");
+      }else setCaptchaAssistStatus("Fetching a new captcha...","loading");
       if(reset){
         storageRemove("kl_erp_cookies");
         const captchaInput=document.getElementById("captchaInput");
@@ -348,33 +379,75 @@
           if(captchaInput)captchaInput.value="";
           captchaLastSource="";
           captchaSolveGeneration++;
-          setCaptchaAssistStatus("Reading captcha locally...","loading");
+          captchaWrap.classList.add("captcha-auto-mode");
+          if(!autoRelogin)setCaptchaAssistStatus("Reading captcha locally...","loading");
           captchaWrap.classList.remove("hidden");
           captchaImg.src=d.captchaDataUrl;
           requestCaptchaAutoFill(captchaImg);
-          const u=document.getElementById("username"),p=document.getElementById("password");
-          if(u&&p&&captchaInput&&u.value&&p.value)setTimeout(()=>captchaInput.focus(),60);
-}
+        }else if(d.captchaRequired===false||d.noCaptchaRequired===true){
+          captchaNotRequired=true;
+          document.getElementById("captchaWrap")?.classList.add("hidden");
+          setCaptchaAssistStatus("No captcha required.","ready");
+          if(captchaAutoSubmitPending){captchaAutoSubmitPending=false;setCaptchaAssistStatus("No captcha required. Signing in now...","ready");void submitLoginCredentials();}
+        }else{
+          captchaAutoSubmitPending=false;
+          captchaWrap?.classList.remove("captcha-auto-mode");
+          setCaptchaAssistStatus("The server did not provide a captcha. Please retry sign in.","error");
+        }
       }catch(e){
+        captchaAutoSubmitPending=false;
+        captchaWrap?.classList.remove("captcha-auto-mode");
         err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(e.message))}</span><button type="button" class="m3-btn m3-btn-filled m3-btn-sm" onclick="initLogin(true,false)">Retry</button></div>`;
         err.classList.remove("hidden");
-        if(reset)setCaptchaAssistStatus("Could not refresh the captcha. Please try again.","error");
+        setCaptchaAssistStatus("Could not load the captcha. Retry or sign in manually if no captcha is required.","error");
       }
       finally{stop();if(refBtn)refBtn.disabled=false;}
     }
 
-    document.getElementById("loginForm").addEventListener("submit",async e=>{
-      e.preventDefault();
+    async function submitLoginCredentials(){
+      if(loginSubmitInFlight)return;
       const btn=document.getElementById("loginBtn"),txt=document.getElementById("loginBtnText"),err=document.getElementById("loginErr"),banner=document.getElementById("loginStatusBanner");
+      const captchaInput=document.getElementById("captchaInput"),captchaWrap=document.getElementById("captchaWrap");
+      if(!captchaInput.value.trim()&&!captchaNotRequired){
+        const status=document.getElementById("captchaAssistStatus");
+        if(status?.dataset.state==="loading"){
+          captchaAutoSubmitPending=true;
+          setCaptchaAssistStatus("Reading captcha locally. Sign in will continue automatically...","loading");
+        }else{
+          captchaWrap.classList.remove("captcha-auto-mode");
+          captchaInput.focus();
+          setCaptchaAssistStatus("Please enter the captcha to continue.","error");
+        }
+        return;
+      }
+      loginSubmitInFlight=true;
       btn.disabled=true;txt.textContent="Signing In...";err.classList.add("hidden");
       const stop=startLoginBanner(banner,"Authenticating with KL ERP servers...");
       try{
-        const d=await apiCall("/api/login",{method:"POST",body:JSON.stringify({username:document.getElementById("username").value.trim(),password:document.getElementById("password").value,captcha:document.getElementById("captchaInput").value.trim(),formMeta:loginMeta})},{retries:1,timeoutMs:24000});
+        const d=await apiCall("/api/login",{method:"POST",body:JSON.stringify({username:document.getElementById("username").value.trim(),password:document.getElementById("password").value,captcha:captchaInput.value.trim(),formMeta:loginMeta})},{retries:1,timeoutMs:24000});
+        saveLoginCredentials();
         clearSessionState();
         if(d.cookies)setCookies(d.cookies);
         stop();showApp();switchTab("dashboard");
-      }catch(x){stop();err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(x.message))}</span></div>`;err.classList.remove("hidden");document.getElementById("captchaInput").value="";initLogin(false,true);}
-      finally{btn.disabled=false;txt.textContent="Sign In";}
+      }catch(x){stop();err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(x.message))}</span></div>`;err.classList.remove("hidden");captchaInput.value="";captchaAutoSubmitPending=false;initLogin(false,true).then(()=>captchaWrap.classList.remove("captcha-auto-mode"));}
+      finally{btn.disabled=false;txt.textContent="Sign In";loginSubmitInFlight=false;}
+    }
+
+    function useSavedLogin(){
+      const saved=getSavedLogin();
+      if(!saved){restoreSavedLogin();return;}
+      document.getElementById("username").value=saved.username;
+      document.getElementById("password").value=saved.password;
+      captchaAutoSubmitPending=true;
+      const captchaInput=document.getElementById("captchaInput"),status=document.getElementById("captchaAssistStatus");
+      if(captchaInput.value.trim()&&status?.dataset.state==="ready"){captchaAutoSubmitPending=false;void submitLoginCredentials();return;}
+      setCaptchaAssistStatus("Using saved login. Reading captcha and signing in...","loading");
+      if(!document.getElementById("captchaImg")?.src)initLogin(true,false);
+    }
+
+    document.getElementById("loginForm").addEventListener("submit",event=>{
+      event.preventDefault();
+      void submitLoginCredentials();
     });
 
     function clearSessionState() {
@@ -445,7 +518,7 @@
       if (typeof populateSelects === "function") populateSelects();
     }
 
-    function logout(){clearSessionState();showLogin(false);}
+    function logout(){captchaAutoSubmitPending=false;clearSessionState();showLogin(false);}
 
 function switchTab(t){
       if(t!=="dashboard"&&dashTimerInterval){clearInterval(dashTimerInterval);dashTimerInterval=null;}
@@ -453,7 +526,8 @@ function switchTab(t){
         const on = b.dataset.tab === t;
         b.classList.toggle("active", on);
         if (on && window.innerWidth <= 768) {
-          b.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+          const nav=b.parentElement;
+          nav?.scrollTo({left:b.offsetLeft-(nav.clientWidth-b.offsetWidth)/2,behavior:"smooth"});
         }
       });
       for(const n of["dashboard","cgpa","endexam","internals","attendance","timetable","seating","feedues","feeorders","handouts","profile"]){
