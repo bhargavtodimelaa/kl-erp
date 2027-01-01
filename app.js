@@ -440,7 +440,7 @@
       document.getElementById("password").value=saved.password;
       captchaAutoSubmitPending=true;
       const captchaInput=document.getElementById("captchaInput"),status=document.getElementById("captchaAssistStatus");
-      if(captchaInput.value.trim()&&status?.dataset.state==="ready"){captchaAutoSubmitPending=false;void submitLoginCredentials();return;}
+      if((captchaInput.value.trim()||captchaNotRequired)&&status?.dataset.state==="ready"){captchaAutoSubmitPending=false;void submitLoginCredentials();return;}
       setCaptchaAssistStatus("Using saved login. Reading captcha and signing in...","loading");
       if(!document.getElementById("captchaImg")?.src)initLogin(true,false);
     }
