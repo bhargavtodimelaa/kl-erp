@@ -6,7 +6,7 @@
     const MAX_FRESH_PER_MIN=5,FRESH_WINDOW_MS=60000,FRESH_STORAGE_KEY="kl_erp_fresh_timestamps";
     let loginMeta=null,currentHandoutData=null,selectedCos=new Set(),latestAttendanceData=null,latestConsolidatedSubjects=[],latestInternalsData=null,internalsCalcGeneration=0,activeGlobalRequests=0;
     const prefetchCache=new Map(),inflightRequests=new Map(),requestVersions=new Map();
-    let memoryFreshTimestamps=[],sessionGeneration=0,captchaAutoSubmitPending=false,loginSubmitInFlight=false,captchaNotRequired=false,autoSubmitSuppressed=false,manualLogoutRequiresAction=false;
+    let memoryFreshTimestamps=[],sessionGeneration=0,captchaAutoSubmitPending=false,loginSubmitInFlight=false,captchaNotRequired=false,autoSubmitSuppressed=false,manualLogoutRequiresAction=false,loginFailureCount=0;
 
     const apiUrl=p=>API_BASE+p;
     const storageGet=(key,fallback=null)=>{try{const value=localStorage.getItem(key);return value===null?fallback:value;}catch{return fallback;}};
@@ -67,9 +67,11 @@
       return()=>{clearInterval(timer);endGlobalProgress();banner.className="m3-banner hidden";};
     }
 
-    function formatLoginError(raw){const c=String(raw||"").trim(),l=c.toLowerCase();return(l.includes("incorrect username")||l.includes("incorrect password")||l.includes("verification code")||l.includes("captcha"))?"Incorrect University ID, password, or captcha. Please verify and try again.":(c||"Unable to sign in. Please check your credentials and connection.");}
+    function formatLoginError(raw){const c=String(raw||"").trim(),l=c.toLowerCase();if(/captcha|verification code|verification text/.test(l))return"Captcha was incorrect or expired. Please check the new captcha and try again.";if(/incorrect|invalid.*(credential|password|username)|wrong password|wrong username|credential.*invalid|authentication failed|failed to authenticate|login failed|unauthorized/.test(l))return"Incorrect University ID or password. Please verify your credentials and try again.";if(/timeout|failed to fetch|network|offline|gateway/.test(l))return"Sign-in could not reach KL ERP. Check your connection and try again.";return c||"Unable to sign in. Please check your credentials and connection.";}
     function classifyError(err){const m=String(err?.message||err||"Unknown network error"),l=m.toLowerCase();if(l.includes("session expired")||l.includes("401"))return{title:"Session Expired",detail:"Your KL ERP session timed out. Please sign in again.",retryable:false};if(l.includes("abort")||l.includes("timeout")||l.includes("504")||l.includes("502"))return{title:"KL ERP Server Timed Out",detail:"The upstream university server (newerp.kluniversity.in) took too long to respond.",retryable:true};if(l.includes("failed to fetch")||l.includes("networkerror")||l.includes("offline"))return{title:"Network Connection Lost",detail:"Unable to reach the gateway. Check your internet connection and retry.",retryable:true};if(l.includes("rate limit"))return{title:"Refresh Rate Limit",detail:m,retryable:false};return{title:"Unable to Load Data",detail:m,retryable:true};}
     function renderErrorCard(container,err,retryFn){if(err?.staleSession||err?.staleRequest)return;const i=classifyError(err);container.innerHTML=`<div class="m3-error-card"><div class="m3-error-card-info"><span class="material-symbols-rounded" style="font-size:24px;margin-top:2px;">error</span><div><div style="font-weight:700;font-size:15px;margin-bottom:2px;">${escAttr(i.title)}</div><div style="font-size:13px;opacity:0.92;">${escAttr(i.detail)}</div></div></div>${i.retryable&&retryFn?`<button class="m3-btn m3-btn-filled" onclick="${retryFn}"><span class="material-symbols-rounded">refresh</span>Retry Now</button>`:""}</div>`;}
+    function isLoginRejection(err){const message=String(err?.message||err||"").toLowerCase();if(/timeout|failed to fetch|network|offline|gateway|session expired|abort|server returned status 5/.test(message))return false;return !!err?.noRetry||/incorrect|invalid|wrong|captcha|verification|credential|password|username|authentication|login failed|unauthorized/.test(message);}
+    function handleLoadFailure(container,err,retryFn,fresh=false){if(err?.staleSession||err?.staleRequest)return;if(fresh){showToast(`Refresh failed: ${classifyError(err).detail}`,true);return;}renderErrorCard(container,err,retryFn);}
 
     async function fetchWithTimeout(url,opts={},ms=22000){const c=new AbortController(),id=setTimeout(()=>c.abort(),ms);try{return await fetch(url,{...opts,signal:c.signal});}catch(e){if(e.name==="AbortError")throw new Error("Request timed out waiting for KL ERP server.");throw e;}finally{clearTimeout(id);}}
     async function apiCall(endpoint,opts={},cfg={}){
@@ -78,7 +80,7 @@
         try{
           if(attempt>0){const s=document.getElementById("activeLoaderSub");if(s)s.textContent=`Upstream hiccup — automatic retry ${attempt} of ${maxRetries}...`;await sleep(750*Math.pow(2,attempt-1));}
           if(generation!==sessionGeneration){const e=new Error("The session changed while this request was running.");e.noRetry=true;e.staleSession=true;throw e;}
-          const res=await fetchWithTimeout(apiUrl(endpoint),{...opts,headers:{"Content-Type":"application/json","X-ERP-Cookies":getCookies(),...(opts.headers||{})}},ms);
+          const res=await fetchWithTimeout(apiUrl(endpoint),{...opts,cache:"no-store",headers:{"Content-Type":"application/json","X-ERP-Cookies":getCookies(),...(opts.headers||{})}},ms);
           if(generation!==sessionGeneration){const e=new Error("The session changed while this request was running.");e.noRetry=true;e.staleSession=true;throw e;}
           let d;try{d=await res.json();}catch{throw new Error(`Invalid response received from server (HTTP ${res.status}).`);}
           if(generation!==sessionGeneration){const e=new Error("The session changed while this request was running.");e.noRetry=true;e.staleSession=true;throw e;}
@@ -327,10 +329,12 @@
         }
         const username=document.getElementById("username")?.value.trim(),password=document.getElementById("password")?.value;
         const credentialsReady=!!(username&&password);
-        const shouldSubmit=credentialsReady&&(captchaAutoSubmitPending||(!autoSubmitSuppressed&&!manualLogoutRequiresAction));
+        const manualAfterFailures=loginFailureCount>=2;
+        const shouldSubmit=credentialsReady&&(captchaAutoSubmitPending||(!manualAfterFailures&&!autoSubmitSuppressed&&!manualLogoutRequiresAction));
         if(shouldSubmit)captchaAutoSubmitPending=false;
-        document.getElementById("captchaWrap")?.classList.add("captcha-auto-mode");
-        const readyMessage=shouldSubmit?"Captcha read. Signing in now...":manualLogoutRequiresAction?(!password?"Captcha read. Enter your password, then select Sign In.":"Captcha read. Select Sign In or Use saved login to continue."):!password?"Captcha read. Enter your password to sign in.":!username?"Captcha read. Enter your University ID to sign in.":"Captcha read automatically. Select Sign In when ready.";
+        const captchaWrap=document.getElementById("captchaWrap");
+        captchaWrap?.classList.toggle("captcha-auto-mode",loginFailureCount<2);
+        const readyMessage=manualAfterFailures?"Two sign-in attempts failed. Check the visible captcha and click Sign In.":shouldSubmit?"Captcha read. Signing in now...":manualLogoutRequiresAction?(!password?"Captcha read. Enter your password, then select Sign In.":"Captcha read. Select Sign In or Use saved login to continue."):!password?"Captcha read. Enter your password to sign in.":!username?"Captcha read. Enter your University ID to sign in.":"Captcha read automatically. Select Sign In when ready.";
         setCaptchaAssistStatus(readyMessage, "ready");
         if(shouldSubmit)void submitLoginCredentials();
       } catch (error) {
@@ -430,11 +434,13 @@
       const stop=startLoginBanner(banner,"Authenticating with KL ERP servers...");
       try{
         const d=await apiCall("/api/login",{method:"POST",body:JSON.stringify({username:document.getElementById("username").value.trim(),password:document.getElementById("password").value,captcha:captchaInput.value.trim(),formMeta:loginMeta})},{retries:1,timeoutMs:24000});
+        if(d.success===false||d.error){const rejection=new Error(d.error||"Incorrect University ID or password.");rejection.noRetry=true;throw rejection;}
         saveLoginCredentials();
+        loginFailureCount=0;
         clearSessionState();
         if(d.cookies)setCookies(d.cookies);
         stop();showApp();switchTab("dashboard");
-      }catch(x){stop();err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(x.message))}</span></div>`;err.classList.remove("hidden");captchaInput.value="";captchaAutoSubmitPending=false;autoSubmitSuppressed=true;initLogin(false,true).then(()=>captchaWrap.classList.remove("captcha-auto-mode"));}
+      }catch(x){stop();if(isLoginRejection(x))loginFailureCount++;err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(x.message))}</span></div>`;err.classList.remove("hidden");captchaInput.value="";captchaAutoSubmitPending=false;autoSubmitSuppressed=true;initLogin(false,true).then(()=>{if(loginFailureCount>=2){captchaWrap.classList.remove("captcha-auto-mode");setCaptchaAssistStatus("Two sign-in attempts failed. Check the visible captcha and click Sign In.","error");}});}
       finally{btn.disabled=false;txt.textContent="Sign In";loginSubmitInFlight=false;}
     }
 
@@ -604,7 +610,7 @@ function switchTab(t){
         document.getElementById("cgpaStats").innerHTML=`<div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">grade</span>Cumulative GPA</div><div class="stat-val ok">${escAttr(s.cgpa)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">verified</span>Credits (Obt / Reg)</div><div class="stat-val">${escAttr(s.obtained_credits)} / ${escAttr(s.registered_credits)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">functions</span>Cumulative Points</div><div class="stat-val">${escAttr(s.cumulative_points)}</div></div><div class="m3-stat-card"><div class="stat-label"><span class="material-symbols-rounded" style="font-size:16px;">hourglass_empty</span>Awaiting Credits</div><div class="stat-val">${escAttr(s.awaiting_credits)}</div></div>`;
         document.getElementById("cgpaSems").innerHTML=semesters.map(sem=>`<div class="m3-sem-card"><div style="color:var(--md-sys-color-primary);font-weight:700;font-size:13px;">${escAttr(sem.label)}</div><div style="font-size:22px;font-weight:700;color:var(--md-status-ok);">${escAttr(sem.sgpa)} <span style="font-size:12px;font-weight:600;color:var(--md-sys-color-on-surface-variant);">SGPA</span></div><div style="font-size:12.5px;color:var(--md-sys-color-on-surface-variant);">${escAttr(sem.courses_count)} Courses • ${escAttr(sem.credits)} Cr • ${escAttr(sem.points)} Pts</div></div>`).join("");
         document.querySelector("#cgpaTable tbody").innerHTML=courses.map(c=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course Name" style="font-weight:500;">${escAttr(c.course_name)}</td><td data-label="Semester">${escAttr(c.academic_year)} (${escAttr(c.semester)})</td><td data-label="Grade"><span class="m3-badge ${c.grade==="F"?"fail":"pass"}">${escAttr(c.grade)}</span></td><td data-label="Points">${escAttr(c.grade_point)}</td><td data-label="Credits">${escAttr(c.credits)}</td><td data-label="Status"><span class="m3-badge ${c.promotion==="F"?"fail":"pass"}">${escAttr(c.promotion)}</span></td><td data-label="Details">${c.view_href?`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.view_href)}','${escJs(c.course_code)}')">View</button>`:"—"}</td></tr>`).join("");
-      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(lEl,e,"loadCgpa(false)");}
+      }catch(e){stop();if(fresh)endGlobalProgress();handleLoadFailure(lEl,e,"loadCgpa(false)",fresh);}
     }
     function filterCgpaTable(){const q=document.getElementById("cgpaFilter").value.toLowerCase();document.querySelectorAll("#cgpaTable tbody tr").forEach(tr=>{tr.style.display=tr.innerText.toLowerCase().includes(q)?"":"none";});}
 
@@ -618,7 +624,7 @@ function switchTab(t){
         stop();if(fresh)endGlobalProgress();box.dataset.loadedKey=k;
         if(!Array.isArray(d.courses)||!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No courses declared for this term. ${escAttr(Array.isArray(d.notices)?d.notices.join(" "):"")}</div>`;return;}
         box.innerHTML=`<div class="stats-grid"><div class="m3-stat-card"><div class="stat-label">Term SGPA</div><div class="stat-val ok">${escAttr(d.sgpa)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Credits</div><div class="stat-val">${escAttr(d.total_credits)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Points</div><div class="stat-val">${escAttr(d.total_points)}</div></div></div><div class="m3-table-container"><table><thead><tr><th>#</th><th>Code</th><th>Course</th><th>Grade</th><th>Points</th><th>Credits</th><th>Status</th><th>Details</th></tr></thead><tbody>${d.courses.map(c=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course" style="font-weight:500;">${escAttr(c.course_name)}</td><td data-label="Grade"><span class="m3-badge ${c.grade==="F"?"fail":"pass"}">${escAttr(c.grade)}</span></td><td data-label="Points">${escAttr(c.grade_point)}</td><td data-label="Credits">${escAttr(c.credits)}</td><td data-label="Status">${escAttr(c.promotion)}</td><td data-label="Details">${c.view_href?`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.view_href)}','${escJs(c.course_code)}')">View</button>`:"—"}</td></tr>`).join("")}</tbody></table></div>`;
-      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadEndExam(false)");}
+      }catch(e){stop();if(fresh)endGlobalProgress();handleLoadFailure(box,e,"loadEndExam(false)",fresh);}
     }
 
     async function loadInternals(fresh=false){
@@ -632,7 +638,7 @@ function switchTab(t){
         if(!Array.isArray(d.courses)||!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No internal marks found for this term. ${escAttr(Array.isArray(d.notices)?d.notices.join(" "):"")}</div>`;return;}
         box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>#</th><th>Code</th><th>Course Name</th><th>Evaluation Components</th><th>Weighted Final (Expected)</th></tr></thead><tbody>${d.courses.map((c,i)=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course Name" style="font-weight:500;">${escAttr(c.course_name)}</td><td data-label="Components"><div>${(Array.isArray(c.components)?c.components:[]).map(m=>`<button class="comp-chip" onclick="openBreakdown('${escJs(m.href)}','${escJs(c.course_code+" - "+m.name)}')">${escAttr(m.name)}</button>`).join("")||"—"}</div></td><td data-label="Weighted Final" id="int-total-${i}" style="min-width:170px;"><span style="font-size:12px;color:var(--md-sys-color-on-surface-variant);">Queued (Subject #${i+1})...</span></td></tr>`).join("")}</tbody></table></div>`;
         runSequentialInternalsCalculation(fresh);
-      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadInternals(false)");}
+      }catch(e){stop();if(fresh)endGlobalProgress();handleLoadFailure(box,e,"loadInternals(false)",fresh);}
     }
 
     function extractWeightedFromBreakdown(b){
@@ -730,7 +736,7 @@ function switchTab(t){
         const u=computeConsolidatedSubjects(d.rows);latestConsolidatedSubjects=u;
         if(!document.getElementById("condStatusPanel").classList.contains("hidden"))renderCondonationPanel(u);
         box.innerHTML=`<div class="stats-grid"><div class="m3-stat-card"><div class="stat-label">Overall Aggregate</div><div class="stat-val ok">${escAttr(d.overall_pct)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Conducted</div><div class="stat-val">${escAttr(d.total_conducted)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Attended</div><div class="stat-val ok">${escAttr(d.total_attended)}</div></div><div class="m3-stat-card"><div class="stat-label">Total Absent</div><div class="stat-val bad">${escAttr(d.total_absent)}</div></div></div><div class="m3-table-container"><table><thead><tr><th>Code</th><th>Course</th><th>Components</th><th>Cond</th><th>Att</th><th>Abs</th><th>Aggregate</th><th>Condonation</th><th>Register</th></tr></thead><tbody>${u.map((x,idx)=>`<tr><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:700;">${escAttr(x.course_code)}</td><td data-label="Course" style="font-weight:500;">${escAttr(x.course_desc)}</td><td data-label="Components"><div>${x.components.map(c=>`<span class="m3-badge ${c.erpCompPct<75?"fail":c.erpCompPct<=85?"warn":"pass"}" style="margin:2px 4px 2px 0;">${c.ltps}: ${c.erpCompPct}% (${c.attended}/${c.conducted})</span>`).join("")}</div></td><td data-label="Conducted">${x.total_conducted}</td><td data-label="Attended" style="color:var(--md-status-ok);font-weight:700;">${x.total_attended}</td><td data-label="Absent" style="color:var(--md-status-error);font-weight:700;">${x.total_absent}</td><td data-label="Aggregate"><span class="m3-badge ${x.badgeClass}" style="font-size:13px;" title="Exact: ${x.exactDisplay}% (${x.weightedAtt}/${x.weightedCond})">${x.roundedPct}%</span> <span style="font-size:11.5px;color:var(--md-sys-color-on-surface-variant);">(${x.exactDisplay}%)</span></td><td data-label="Condonation"><span class="m3-badge ${x.badgeClass}">${escAttr(x.statusLabel)}</span></td><td data-label="Register"><div style="display:flex;flex-wrap:wrap;gap:4px;justify-content:flex-end;"><button class="m3-btn m3-btn-outlined m3-btn-sm" onclick="openAttendanceCalcModal(${idx})">Calc</button>${x.components.filter(c=>c.reg_href).map(c=>`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.reg_href)}','${escJs(x.course_code+" ("+c.ltps+")")}')">${c.ltps} Reg</button>`).join("")}</div></td></tr>`).join("")}</tbody></table></div>`;
-      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadAttendance(false)");}
+      }catch(e){stop();if(fresh)endGlobalProgress();handleLoadFailure(box,e,"loadAttendance(false)",fresh);}
       renderCalculators();
     }
 
@@ -753,7 +759,6 @@ function switchTab(t){
           const tm=PERIOD_TIMINGS[Number(p)];
           return `<th>P${escAttr(p)}${tm?`<span class="tt-period-time">${tm.start}–${tm.end}</span>`:""}</th>`;
         }).join("");
-        const dayPrefixes=["sun","mon","tue","wed","thu","fri","sat"];
         const desktopRows=days.map(day=>`<tr><th scope="row" class="tt-day-label">${escAttr(day.day||"Day")}</th>${periods.map((period,index)=>{
           const slot=Array.isArray(day.slots)?day.slots[index]:null;
           if(!slot||slot.empty||!slot.code)return `<td class="tt-empty-cell"><span>—</span></td>`;
@@ -761,16 +766,8 @@ function switchTab(t){
           const slotType=String(slot.ltps||"").replace(/[^a-z]/gi,"")||"L";
           return `<td><div class="slot-card slot-${escAttr(slotType)}"><strong class="tt-slot-code mono">${escAttr(slot.code)}${slot.ltps?` [${escAttr(slot.ltps)}]`:""}</strong>${courseName?`<div class="tt-course-name">${escAttr(courseName)}</div>`:""}<div class="tt-slot-meta">${slot.section?`<span>${escAttr(slot.section)}</span>`:""}${slot.room?`<span class="tt-room">${escAttr(slot.room)}</span>`:""}</div>${faculty?`<div class="tt-faculty">${escAttr(faculty)}</div>`:""}</div></td>`;
         }).join("")}</tr>`).join("");
-        const mobileDays=days.map(day=>{
-          const dayName=String(day.day||"Day"),dayIndex=dayPrefixes.findIndex(prefix=>dayName.trim().toLowerCase().startsWith(prefix));
-          const blocks=dayIndex>=0?getDayBlocks(d,dayIndex):[];
-          return `<article class="tt-mobile-day"><header class="tt-mobile-day-header"><h3>${escAttr(dayName)}</h3><span>${blocks.length} ${blocks.length===1?"class":"classes"}</span></header>${blocks.length?`<div class="tt-mobile-class-list">${blocks.map(block=>{
-            const periodLabel=block.startPeriod===block.endPeriod?`P${block.startPeriod}`:`P${block.startPeriod}–P${block.endPeriod}`;
-            return `<div class="tt-mobile-class"><div class="tt-mobile-time"><strong>${fmt12(block.start)}</strong><span>${fmt12(block.end)}</span><small>${periodLabel}</small></div><div class="tt-mobile-class-main"><strong class="mono">${escAttr(block.code)}${block.ltps?` [${escAttr(block.ltps)}]`:""}</strong>${block.name?`<span class="tt-mobile-course-name">${escAttr(block.name)}</span>`:""}<div class="tt-mobile-meta">${block.room?`<span class="tt-mobile-room"><span class="material-symbols-rounded" aria-hidden="true">location_on</span>${escAttr(block.room)}</span>`:""}${block.section?`<span>Section ${escAttr(block.section)}</span>`:""}</div>${block.faculty?`<span class="tt-faculty">${escAttr(block.faculty)}</span>`:""}</div></div>`;
-          }).join("")}</div>`:`<div class="tt-mobile-empty">No classes</div>`}</article>`;
-        }).join("");
-        box.innerHTML=`<div class="tt-responsive-view"><div class="tt-grid-hint"><span class="material-symbols-rounded" aria-hidden="true">calendar_view_week</span><span>Compact week view · room and course details shown per class</span></div><div class="m3-table-container keep-grid"><table><thead><tr><th class="tt-day-label">Day</th>${headCols}</tr></thead><tbody>${desktopRows}</tbody></table></div><div class="tt-mobile-week">${mobileDays}</div></div>`;
-      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadTimetable(false)");}
+        box.innerHTML=`<div class="tt-responsive-view"><div class="tt-grid-hint"><span class="material-symbols-rounded" aria-hidden="true">calendar_view_week</span><span>Weekly timetable · swipe sideways on smaller screens to see all periods</span></div><div class="m3-table-container keep-grid" role="region" aria-label="Weekly timetable" tabindex="0"><table><thead><tr><th class="tt-day-label">Day</th>${headCols}</tr></thead><tbody>${desktopRows}</tbody></table></div></div>`;
+      }catch(e){stop();if(fresh)endGlobalProgress();handleLoadFailure(box,e,"loadTimetable(false)",fresh);}
     }
     async function loadSeating(fresh=false){
       const box=document.getElementById("seatingContent");if(!fresh&&prefetchCache.has("seating")&&box.dataset.loadedKey==="seating")return;
@@ -780,7 +777,7 @@ function switchTab(t){
         stop();if(fresh)endGlobalProgress();box.dataset.loadedKey="seating";
         if(!Array.isArray(d.items)||!d.items.length){box.innerHTML=`<div class="m3-stat-card">No seating allotment found. ${escAttr(Array.isArray(d.notices)?d.notices.join(" "):"")}</div>`;return;}
         box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>#</th><th>Date</th><th>Exam Type</th><th>Slot</th><th>Course</th><th>Room No</th><th>Ref ID</th></tr></thead><tbody>${d.items.map(i=>`<tr><td data-label="#">${escAttr(i.index)}</td><td data-label="Date">${escAttr(i.exam_date)}</td><td data-label="Exam Type">${escAttr(i.exam_type)}</td><td data-label="Slot">${escAttr(i.exam_slot)}</td><td data-label="Course" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(i.course_code)}</td><td data-label="Room No"><span class="m3-badge pass">${escAttr(i.room_no)}</span></td><td data-label="Ref ID">${escAttr(i.ref_id)}</td></tr>`).join("")}</tbody></table></div>`;
-      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadSeating(false)");}
+      }catch(e){stop();if(fresh)endGlobalProgress();handleLoadFailure(box,e,"loadSeating(false)",fresh);}
     }
 
     async function loadFeeDues(fresh=false){
@@ -792,7 +789,7 @@ function switchTab(t){
         let h="";const consolidated=d.consolidate_row&&typeof d.consolidate_row==="object"?d.consolidate_row:{};if(Object.keys(consolidated).length)h+=`<div class="stats-grid">${Object.entries(consolidated).map(([k,v])=>`<div class="m3-stat-card"><div class="stat-label">${escAttr(k)}</div><div class="stat-val">${escAttr(v)}</div></div>`).join("")}</div>`;
         for(const s of (Array.isArray(d.sections)?d.sections:[]))h+=`<h3 style="color:var(--md-sys-color-on-surface);margin:16px 0 10px;font-size:15.5px;font-weight:700;">${escAttr(s.title)}</h3><div class="m3-table-container"><table><thead><tr>${(Array.isArray(s.headers)?s.headers:[]).map(x=>`<th>${escAttr(x)}</th>`).join("")}</tr></thead><tbody>${(Array.isArray(s.rows)?s.rows:[]).map(r=>`<tr>${(Array.isArray(s.headers)?s.headers:[]).map(x=>`<td data-label="${escAttr(x)}">${escAttr(r.columns?.[x]||"")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
         box.innerHTML=h||`<div class="m3-stat-card">No fee due records found. ${escAttr(Array.isArray(d.notices)?d.notices.join(" "):"")}</div>`;
-      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadFeeDues(false)");}
+      }catch(e){stop();if(fresh)endGlobalProgress();handleLoadFailure(box,e,"loadFeeDues(false)",fresh);}
     }
 async function loadFeeOrders(fresh=false){
   const box=document.getElementById("feeOrdersContent");if(!fresh&&prefetchCache.has("feeorders")&&box.dataset.loadedKey==="feeorders")return;
@@ -865,7 +862,7 @@ async function loadFeeOrders(fresh=false){
     }
 
     box.innerHTML=summaryHtml+`<div class="m3-table-container"><table><thead><tr><th>Order No</th><th>AY / Sem</th><th>Fee Type</th><th>Description</th><th>Amount</th><th>Date</th><th>Status</th></tr></thead><tbody>${orders.map(o=>`<tr><td data-label="Order No" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(o.order_no)}</td><td data-label="AY / Sem">${escAttr(o.academic_year)} (${escAttr(o.semester)})</td><td data-label="Fee Type">${escAttr(o.fee_type)}</td><td data-label="Description">${escAttr(o.fee_desc)}</td><td data-label="Amount"><strong>${escAttr(o.currency)} ${escAttr(o.amount)}</strong></td><td data-label="Date">${escAttr(o.date)}</td><td data-label="Status"><span class="m3-badge ${isSuccess(o)?"pass":"warn"}">${escAttr(o.status)}</span></td></tr>`).join("")}</tbody></table></div>`;
-  }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadFeeOrders(false)");}
+  }catch(e){stop();if(fresh)endGlobalProgress();handleLoadFailure(box,e,"loadFeeOrders(false)",fresh);}
 }
 async function loadProfile(fresh=false){
   const box=document.getElementById("profileContent");
@@ -918,7 +915,7 @@ document.getElementById("studentAvatar").textContent=initials;
     }
   }catch(e){
     stop();if(fresh)endGlobalProgress();
-    if(!fresh)renderErrorCard(box,e,"loadProfile(false)");
+    handleLoadFailure(box,e,"loadProfile(false)",fresh);
   }
 }
 
@@ -932,7 +929,7 @@ document.getElementById("studentAvatar").textContent=initials;
         stop();if(fresh)endGlobalProgress();box.dataset.loadedKey=k;
         if(!Array.isArray(d.courses)||!d.courses.length){box.innerHTML=`<div class="m3-stat-card">No course handouts found. ${escAttr(Array.isArray(d.notices)?d.notices.join(" "):"")}</div>`;return;}
         box.innerHTML=`<div class="m3-table-container"><table><thead><tr><th>#</th><th>Code</th><th>Course Name</th><th>Year / Sem</th><th>Department</th><th>Handout</th></tr></thead><tbody>${d.courses.map(c=>`<tr><td data-label="#">${escAttr(c.index)}</td><td data-label="Code" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(c.course_code)}</td><td data-label="Course Name" style="font-weight:500;">${escAttr(c.course_desc)}</td><td data-label="Year / Sem">${escAttr(c.offering_year)} (${escAttr(c.semester)})</td><td data-label="Department">${escAttr(c.offered_by)}</td><td data-label="Handout">${c.view_href?`<button class="m3-btn m3-btn-tonal m3-btn-sm" onclick="openBreakdown('${escJs(c.view_href)}','${escJs(c.course_code)}')">View Handout</button>`:"—"}</td></tr>`).join("")}</tbody></table></div>`;
-      }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadHandouts(false)");}
+      }catch(e){stop();if(fresh)endGlobalProgress();handleLoadFailure(box,e,"loadHandouts(false)",fresh);}
     }
 
     function copyFullSyllabus(){if(!currentHandoutData)return;const r=(currentHandoutData.rows||[]).find(x=>x.label.toLowerCase().includes("syllabus")),t=currentHandoutData.syllabus||(r?r.value:"");if(t)navigator.clipboard.writeText(t).then(()=>showToast("Full Syllabus copied to clipboard!"));else showToast("No syllabus text available for this course.",true);}
@@ -1922,7 +1919,7 @@ async function loadDashboard(fresh = false) {
   } catch (e) {
     stop();
     if (fresh) endGlobalProgress();
-    if (!fresh) renderErrorCard(box, e, "loadDashboard(false)");
+    handleLoadFailure(box, e, "loadDashboard(false)", fresh);
   }
 }
 
