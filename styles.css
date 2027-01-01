@@ -231,6 +231,27 @@ h1, h2, h3, h4, p, ul { margin: 0; }
   width: auto;
 }
 
+.captcha-assist-status {
+  min-height: 16px;
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.captcha-assist-status[data-state="ready"] {
+  color: var(--md-status-ok);
+  font-weight: 600;
+}
+
+.captcha-assist-status[data-state="error"] {
+  color: var(--md-status-error);
+}
+
+.captcha-assist-status[data-state="loading"] {
+  color: var(--md-sys-color-primary);
+}
+
 .disclaimer-card {
   margin-top: 6px;
   padding: 12px 14px;
@@ -1868,4 +1889,39 @@ body::before {
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}
+
+/* ===== Today's Holiday Greeting ===== */
+.dashboard-greeting {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 14px;
+  padding: 13px 16px;
+  border: 1px solid var(--ok-border);
+  border-radius: 16px;
+  background: var(--ok-bg);
+  color: var(--md-sys-color-on-surface);
+}
+
+.dashboard-greeting > .material-symbols-rounded {
+  flex: 0 0 auto;
+  color: var(--md-status-ok);
+  font-size: 24px;
+}
+
+.dashboard-greeting > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dashboard-greeting strong {
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.dashboard-greeting > div > span {
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 12px;
 }

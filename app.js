@@ -120,8 +120,221 @@
     function showLogin(keepErr=false){sessionGeneration++;internalsCalcGeneration++;document.getElementById("appView").classList.add("hidden");document.getElementById("loginView").classList.remove("hidden");initLogin(false,keepErr);}
     function showApp(){document.getElementById("loginView").classList.add("hidden");document.getElementById("appView").classList.remove("hidden");}
 
+    const CAPTCHA_OCR_ROOT = "./2.0.2_0/";
+    let captchaOcrRuntimePromise = null;
+    let captchaOcrMetadataPromise = null;
+    let captchaOcrSessionPromise = null;
+    let captchaSolveGeneration = 0;
+    let captchaLastSource = "";
+
+    function captchaOcrAssetUrl(path) {
+      return new URL(path, new URL(CAPTCHA_OCR_ROOT, document.baseURI)).href;
+    }
+
+    function setCaptchaAssistStatus(message, state = "") {
+      const status = document.getElementById("captchaAssistStatus");
+      if (!status) return;
+      status.textContent = message;
+      status.dataset.state = state;
+      status.classList.toggle("hidden", !message);
+    }
+
+    function loadCaptchaOcrRuntime() {
+      if (globalThis.ort?.InferenceSession?.create) return Promise.resolve(globalThis.ort);
+      if (!captchaOcrRuntimePromise) {
+        captchaOcrRuntimePromise = new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = captchaOcrAssetUrl("lib/onnxruntime/ort.min.js");
+          script.async = true;
+          script.onload = () => globalThis.ort?.InferenceSession?.create
+            ? resolve(globalThis.ort)
+            : reject(new Error("ONNX Runtime did not initialize."));
+          script.onerror = () => reject(new Error("Could not load the local captcha reader."));
+          document.head.appendChild(script);
+        }).catch(error => {
+          captchaOcrRuntimePromise = null;
+          throw error;
+        });
+      }
+      return captchaOcrRuntimePromise;
+    }
+
+    function loadCaptchaOcrMetadata() {
+      if (!captchaOcrMetadataPromise) {
+        captchaOcrMetadataPromise = fetch(captchaOcrAssetUrl("model/klerp/klerp_crnn.json"))
+          .then(response => {
+            if (!response.ok) throw new Error("Could not load captcha model metadata.");
+            return response.json();
+          })
+          .catch(error => {
+            captchaOcrMetadataPromise = null;
+            throw error;
+          });
+      }
+      return captchaOcrMetadataPromise;
+    }
+
+    function loadCaptchaOcrSession() {
+      if (!captchaOcrSessionPromise) {
+        captchaOcrSessionPromise = loadCaptchaOcrRuntime().then(ort => {
+          if (ort.env?.wasm) {
+            ort.env.wasm.wasmPaths = captchaOcrAssetUrl("lib/onnxruntime/");
+            ort.env.wasm.numThreads = 1;
+          }
+          return ort.InferenceSession.create(
+            captchaOcrAssetUrl("model/klerp/klerp_crnn.onnx"),
+            { executionProviders: ["wasm"] }
+          );
+        }).catch(error => {
+          captchaOcrSessionPromise = null;
+          throw error;
+        });
+      }
+      return captchaOcrSessionPromise;
+    }
+
+    function processKlerpCaptchaImage(image, width, height) {
+      if (!image || !image.complete || !image.naturalWidth || !image.naturalHeight) {
+        throw new Error("Captcha image is not ready.");
+      }
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      if (!context) throw new Error("Could not prepare captcha image.");
+      context.drawImage(image, 0, 0, width, height);
+      const pixels = context.getImageData(0, 0, width, height).data;
+      const input = new Float32Array(width * height);
+      let maxAlpha = 0;
+      let minAlpha = 1;
+      for (let i = 3; i < pixels.length; i += 4) {
+        const alpha = pixels[i] / 255;
+        maxAlpha = Math.max(maxAlpha, alpha);
+        minAlpha = Math.min(minAlpha, alpha);
+      }
+      const useAlpha = maxAlpha - minAlpha > 0.1;
+      for (let index = 0; index < input.length; index += 1) {
+        const offset = index * 4;
+        if (useAlpha) {
+          input[index] = pixels[offset + 3] / 255;
+        } else {
+          const gray = 0.299 * pixels[offset] + 0.587 * pixels[offset + 1] + 0.114 * pixels[offset + 2];
+          input[index] = (255 - gray) / 255;
+        }
+      }
+      return input;
+    }
+
+    function decodeKlerpCaptcha(output, vocabulary, blankIndex = 0) {
+      const dims = Array.from(output?.dims || []);
+      let timeSteps, classCount;
+      if (dims.length === 3 && dims[0] === 1) [, timeSteps, classCount] = dims;
+      else if (dims.length === 2) [timeSteps, classCount] = dims;
+      else throw new Error(`Unexpected captcha model output shape: ${dims.join(" x ")}`);
+      if (classCount !== vocabulary.length || blankIndex < 0 || blankIndex >= classCount) {
+        throw new Error("Captcha model output does not match its vocabulary.");
+      }
+      const logits = output.data;
+      if (!logits || logits.length < timeSteps * classCount) throw new Error("Captcha model output is incomplete.");
+      let previous = blankIndex;
+      let text = "";
+      for (let time = 0; time < timeSteps; time += 1) {
+        let bestIndex = 0;
+        let bestValue = -Infinity;
+        for (let index = 0; index < classCount; index += 1) {
+          const value = logits[time * classCount + index];
+          if (value > bestValue) { bestValue = value; bestIndex = index; }
+        }
+        if (bestIndex !== blankIndex && bestIndex !== previous) {
+          const token = vocabulary[bestIndex];
+          if (typeof token !== "string" || !token) throw new Error("Captcha model returned an invalid character.");
+          text += token;
+        }
+        previous = bestIndex;
+      }
+      return text;
+    }
+
+    async function recognizeKlerpCaptcha(image) {
+      const [metadata, session] = await Promise.all([loadCaptchaOcrMetadata(), loadCaptchaOcrSession()]);
+      const width = metadata.img_w || metadata.imageWidth || 120;
+      const height = metadata.img_h || metadata.imageHeight || 50;
+      const pixels = processKlerpCaptchaImage(image, width, height);
+      const ort = globalThis.ort;
+      const input = new ort.Tensor("float32", pixels, [1, 1, height, width]);
+      const inputName = session.inputNames.includes("input") ? "input" : session.inputNames[0];
+      const outputs = await session.run({ [inputName]: input });
+      const output = outputs.logits || outputs[session.outputNames[0]];
+      const vocabulary = metadata.vocabulary || ["", ...(metadata.alphabet || "").split("")];
+      const blankIndex = metadata.blank_idx ?? metadata.blankIndex ?? 0;
+      return decodeKlerpCaptcha(output, vocabulary, blankIndex);
+    }
+
+    function fillCaptchaInput(value) {
+      const input = document.getElementById("captchaInput");
+      if (!input || !value) return false;
+      input.focus();
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      if (setter) setter.call(input, value);
+      else input.value = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    }
+
+    async function requestCaptchaAutoFill(image = document.getElementById("captchaImg")) {
+      if (!image) return;
+      const source = image.currentSrc || image.src;
+      if (!source || source === captchaLastSource) return;
+      if (!image.complete || !image.naturalWidth) {
+        if (image.dataset.ocrWaitingSource !== source) {
+          image.dataset.ocrWaitingSource = source;
+          image.addEventListener("load", () => {
+            if (image.dataset.ocrWaitingSource === source) delete image.dataset.ocrWaitingSource;
+            if ((image.currentSrc || image.src) === source) requestCaptchaAutoFill(image);
+          }, { once: true });
+          image.addEventListener("error", () => {
+            if ((image.currentSrc || image.src) === source) setCaptchaAssistStatus("Captcha image did not load. Please request another one.", "error");
+          }, { once: true });
+        }
+        return;
+      }
+      captchaLastSource = source;
+      const generation = ++captchaSolveGeneration;
+      setCaptchaAssistStatus("Reading captcha locally...", "loading");
+      try {
+        const text = (await recognizeKlerpCaptcha(image)).trim();
+        if (generation !== captchaSolveGeneration || source !== (image.currentSrc || image.src)) return;
+        if (!text || !fillCaptchaInput(text)) {
+          setCaptchaAssistStatus("Could not read this captcha. Please enter it manually.", "error");
+          return;
+        }
+        setCaptchaAssistStatus("Captcha filled. Check it before signing in.", "ready");
+      } catch (error) {
+        if (generation !== captchaSolveGeneration || source !== (image.currentSrc || image.src)) return;
+        console.warn("Captcha auto-fill failed:", error);
+        setCaptchaAssistStatus("Auto-fill is unavailable. Please enter the captcha manually.", "error");
+      }
+    }
+
+    function bindCaptchaAutoFill() {
+      const image = document.getElementById("captchaImg");
+      if (!image || image.dataset.ocrAutoFillBound === "true") return;
+      image.dataset.ocrAutoFillBound = "true";
+      image.addEventListener("load", () => requestCaptchaAutoFill(image));
+      const observer = new MutationObserver(() => requestCaptchaAutoFill(image));
+      observer.observe(image, { attributes: true, attributeFilter: ["src"] });
+    }
+
     async function initLogin(reset=false,keepErr=false){
-      if(reset)storageRemove("kl_erp_cookies");
+      if(reset){
+        storageRemove("kl_erp_cookies");
+        const captchaInput=document.getElementById("captchaInput");
+        if(captchaInput)captchaInput.value="";
+        captchaLastSource="";
+        captchaSolveGeneration++;
+        setCaptchaAssistStatus("Fetching a new captcha...","loading");
+      }
       const err=document.getElementById("loginErr"),banner=document.getElementById("loginStatusBanner"),refBtn=document.getElementById("refreshCapBtn");
       if(!keepErr)err.classList.add("hidden");if(refBtn)refBtn.disabled=true;
       const stop=startLoginBanner(banner,"Connecting to KL ERP & fetching captcha...");
@@ -131,12 +344,22 @@
         if(d.alreadyLoggedIn){stop();showApp();switchTab("dashboard");return;}
         loginMeta=d.formMeta;
         if(d.captchaDataUrl){
-  document.getElementById("captchaWrap").classList.remove("hidden");
-  document.getElementById("captchaImg").src=d.captchaDataUrl;
-  const u=document.getElementById("username"),p=document.getElementById("password"),c=document.getElementById("captchaInput");
-  if(u&&p&&c&&u.value&&p.value)setTimeout(()=>c.focus(),60);
+          const captchaWrap=document.getElementById("captchaWrap"),captchaImg=document.getElementById("captchaImg"),captchaInput=document.getElementById("captchaInput");
+          if(captchaInput)captchaInput.value="";
+          captchaLastSource="";
+          captchaSolveGeneration++;
+          setCaptchaAssistStatus("Reading captcha locally...","loading");
+          captchaWrap.classList.remove("hidden");
+          captchaImg.src=d.captchaDataUrl;
+          requestCaptchaAutoFill(captchaImg);
+          const u=document.getElementById("username"),p=document.getElementById("password");
+          if(u&&p&&captchaInput&&u.value&&p.value)setTimeout(()=>captchaInput.focus(),60);
 }
-      }catch(e){err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(e.message))}</span><button type="button" class="m3-btn m3-btn-filled m3-btn-sm" onclick="initLogin(true,false)">Retry</button></div>`;err.classList.remove("hidden");}
+      }catch(e){
+        err.innerHTML=`<div class="m3-banner-row"><span>${escAttr(formatLoginError(e.message))}</span><button type="button" class="m3-btn m3-btn-filled m3-btn-sm" onclick="initLogin(true,false)">Retry</button></div>`;
+        err.classList.remove("hidden");
+        if(reset)setCaptchaAssistStatus("Could not refresh the captcha. Please try again.","error");
+      }
       finally{stop();if(refBtn)refBtn.disabled=false;}
     }
 
@@ -169,6 +392,9 @@
       requestVersions.clear();
 
       latestTimetableData = null;
+      todaysHoliday = null;
+      todaysHolidayDateKey = "";
+      renderDashboardGreeting();
       dashboardSelectedDay = null;
       latestTermApplied = false;
       attTermApplied = false;
@@ -487,7 +713,7 @@ async function loadFeeOrders(fresh=false){
       return m?parseFloat(m[0]):0;
     };
     const fmtAmt=n=>Number(n||0).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2});
-    const isSuccess=o=>String(o.status||"").trim().toLowerCase()==="success";
+    const isSuccess=o=>/\b(?:success|successful)\b/i.test(String(o.status||""))&&!/\b(?:not|failed|failure|pending|cancelled|canceled|rejected)\b/i.test(String(o.status||""));
 
     const successful=orders.filter(isSuccess);
     const otherCount=orders.length-successful.length;
@@ -543,7 +769,7 @@ async function loadFeeOrders(fresh=false){
       </div>`;
     }
 
-    box.innerHTML=summaryHtml+`<div class="m3-table-container"><table><thead><tr><th>Order No</th><th>AY / Sem</th><th>Fee Type</th><th>Description</th><th>Amount</th><th>Date</th><th>Status</th></tr></thead><tbody>${successful.map(o=>`<tr><td data-label="Order No" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(o.order_no)}</td><td data-label="AY / Sem">${escAttr(o.academic_year)} (${escAttr(o.semester)})</td><td data-label="Fee Type">${escAttr(o.fee_type)}</td><td data-label="Description">${escAttr(o.fee_desc)}</td><td data-label="Amount"><strong>${escAttr(o.currency)} ${escAttr(o.amount)}</strong></td><td data-label="Date">${escAttr(o.date)}</td><td data-label="Status"><span class="m3-badge pass">${escAttr(o.status)}</span></td></tr>`).join("")}</tbody></table></div>`;
+    box.innerHTML=summaryHtml+`<div class="m3-table-container"><table><thead><tr><th>Order No</th><th>AY / Sem</th><th>Fee Type</th><th>Description</th><th>Amount</th><th>Date</th><th>Status</th></tr></thead><tbody>${orders.map(o=>`<tr><td data-label="Order No" class="mono" style="color:var(--md-sys-color-primary);font-weight:600;">${escAttr(o.order_no)}</td><td data-label="AY / Sem">${escAttr(o.academic_year)} (${escAttr(o.semester)})</td><td data-label="Fee Type">${escAttr(o.fee_type)}</td><td data-label="Description">${escAttr(o.fee_desc)}</td><td data-label="Amount"><strong>${escAttr(o.currency)} ${escAttr(o.amount)}</strong></td><td data-label="Date">${escAttr(o.date)}</td><td data-label="Status"><span class="m3-badge ${isSuccess(o)?"pass":"warn"}">${escAttr(o.status)}</span></td></tr>`).join("")}</tbody></table></div>`;
   }catch(e){stop();if(fresh)endGlobalProgress();if(!fresh)renderErrorCard(box,e,"loadFeeOrders(false)");}
 }
 async function loadProfile(fresh=false){
@@ -1404,13 +1630,15 @@ function renderDashboardSnapshot() {
   const lt = getLatestTerm();
   const termBadge = lt ? `<span class="m3-badge warn" style="margin-left:6px;">${escAttr(lt.ay)} • ${escAttr(lt.sem)}</span>` : "";
   const blocks = getDayBlocks(latestTimetableData, dayIdx);
+  const selectedDateKey = toLocalDateKey(getDateForWeekday(dayIdx));
+  const dayHoliday = selectedDateKey === todaysHolidayDateKey ? todaysHoliday : null;
 
   let heroHtml = "";
   if (!blocks.length) {
     const isSunday = dayIdx === 0;
     heroHtml = `<div class="dash-hero done">
       <div class="dash-status-row">
-        <span class="dash-live-pill done">${isSunday ? "Sunday Holiday" : isToday ? "Branch Off" : "No classes planned"}</span>
+        <span class="dash-live-pill done">${dayHoliday ? "Public Holiday" : isSunday ? "Sunday Holiday" : isToday ? "Branch Off" : "No classes planned"}</span>
         <span class="dash-meta">${escAttr(dayLabel)} ${termBadge}</span>
       </div>
       <div class="dash-course-title">${isToday && !isSunday ? "No classes today — you have Branch Off!" : `No classes scheduled for ${escAttr(dayName)}.`}</div>
@@ -1502,6 +1730,72 @@ function renderDashboardSnapshot() {
   box.innerHTML = renderDashboardWeekNav(latestTimetableData, todayIdx, dayIdx) + heroHtml + dayStatsHtml + `<div class="dash-schedule-heading"><div><span class="dash-detail-label">Your day at a glance</span><h3>${isToday ? "Today's schedule" : `${escAttr(dayName)} schedule`}</h3></div><div class="dash-schedule-actions"><div class="dash-schedule-meta">${termBadge}</div><button type="button" class="m3-btn m3-btn-outlined m3-btn-sm" onclick="copyDashboardSchedule()"><span class="material-symbols-rounded">content_copy</span>Copy</button><button type="button" class="m3-btn m3-btn-tonal m3-btn-sm" onclick="shareDashboardSchedule()"><span class="material-symbols-rounded">share</span>Share</button></div></div>${blocks.length ? `<div class="dash-list">${listHtml}</div>` : `<div class="dash-empty-plan"><span class="material-symbols-rounded">event_available</span><strong>No classes scheduled</strong><span>Your open day is clear. Preview another weekday above.</span></div>`}`;
 }
 
+/* ===== Today's Holiday Greeting ===== */
+const HOLIDAYS_REGION = "AP";
+let todaysHoliday = null;
+let todaysHolidayDateKey = "";
+
+function toLocalDateKey(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function getDateForWeekday(dayIndex) {
+  const now = new Date();
+  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  d.setDate(d.getDate() + (dayIndex - d.getDay()));
+  return d;
+}
+
+function getHolidayLabel(holiday) {
+  if (typeof holiday?.name === "string") return holiday.name;
+  return holiday?.name?.en || holiday?.localName || "Holiday";
+}
+
+function getFixedHolidayFallback(dateKey) {
+  return dateKey.endsWith("-01-01")
+    ? { date: dateKey, name: { en: "New Year's Day" } }
+    : null;
+}
+
+function getDashboardGreetingMarkup(now = new Date()) {
+  const dateLabel = now.toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  const holidayIsToday = todaysHoliday && todaysHolidayDateKey === toLocalDateKey(now);
+  let message = now.getHours() < 12 ? "Good morning!" : now.getHours() < 17 ? "Good afternoon!" : "Good evening!";
+  let icon = "waving_hand";
+
+  if (holidayIsToday) {
+    const name = getHolidayLabel(todaysHoliday);
+    message = /new year/i.test(name) ? "Happy New Year!" : `Happy ${name}!`;
+    icon = "celebration";
+  }
+
+  return `<div class="dashboard-greeting" role="status" aria-live="polite"><span class="material-symbols-rounded" aria-hidden="true">${icon}</span><div><strong>${escAttr(message)}</strong><span>${escAttr(dateLabel)}</span></div></div>`;
+}
+
+function renderDashboardGreeting() {
+  const greeting = document.getElementById("dashboardGreeting");
+  if (greeting) greeting.innerHTML = getDashboardGreetingMarkup();
+}
+
+async function ensureHolidaysLoaded(year = new Date().getFullYear()) {
+  const todayKey = toLocalDateKey();
+  try {
+    const regionParam = HOLIDAYS_REGION ? `&region=${encodeURIComponent(HOLIDAYS_REGION)}` : "";
+    const url = `https://turnshift.app/api/v1/free/holidays?country=IN${regionParam}&year=${year}`;
+    const res = await fetchWithTimeout(url, {}, 10000);
+    if (!res.ok) throw new Error(`Holiday API returned HTTP ${res.status}.`);
+    const data = await res.json();
+    const holidays = Array.isArray(data?.holidays) ? data.holidays : [];
+    todaysHoliday = holidays.find(holiday => String(holiday?.date || "").slice(0, 10) === todayKey) || getFixedHolidayFallback(todayKey);
+  } catch (err) {
+    console.warn("Holiday lookup failed:", err);
+    todaysHoliday = getFixedHolidayFallback(todayKey);
+  }
+  todaysHolidayDateKey = todayKey;
+  renderDashboardGreeting();
+  if (dashboardIsActive() && latestTimetableData) renderDashboardSnapshot();
+}
+
 async function loadDashboard(fresh = false) {
   const box = document.getElementById("dashContent");
   if (!box) return;
@@ -1512,6 +1806,7 @@ async function loadDashboard(fresh = false) {
   else stop = startSmartLoader(box, "Loading Today's Dashboard...");
   try {
     await ensureFacultyCacheLoaded(fresh);
+    ensureHolidaysLoaded(new Date().getFullYear());
     if (!latestTermApplied || fresh) {
       applyLatestTermToSelect("ttAy", "ttSem");
       applyLatestTermToSelect("attAy", "attSem");
@@ -1709,6 +2004,9 @@ document.addEventListener("keydown", event => {
 applyTheme(storageGet(THEME_STORAGE_KEY, "light") || "light");
 
 populateSelects();
+bindCaptchaAutoFill();
+renderDashboardGreeting();
+setInterval(renderDashboardGreeting, 60000);
 if (getCookies()) { showApp(); switchTab("dashboard"); } else showLogin(false);
     if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
